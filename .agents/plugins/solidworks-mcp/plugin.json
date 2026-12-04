@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "solidworks-mcp",
+  "displayName": "SolidWorks Autonomous CAD",
+  "version": "4.0.0",
+  "description": "Natural-language SolidWorks 3D CAD engineering agent controlling local SolidWorks via official COM/API with 23 MCP tools.",
+  "suggestedPrompts": [
+    "Yeni bir parça aç, Ön Düzlem'de 50x50 mm kare çiz, 50 mm ekstrüze et ve boyutları doğrula",
+    "Aktif SolidWorks oturumunu ve açık belgenin unsur ağacını kontrol et",
+    "DIN 6885-1 kamalı mil ve burç montajı oluşturup çakışma testi çalıştır"
+  ]
+}
