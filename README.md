@@ -192,3 +192,8 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ## 8. License
 
 Licensed under the [MIT License](LICENSE). SOLIDWORKS® and `SolidWorks.Interop.*.dll` are trademarks/property of Dassault Systèmes; they are not redistributed in this repository and are sourced locally from the user's own SOLIDWORKS installation during setup.
+
+## 9. Author
+
+**Ahmet Hıdır** — Mechanical Engineering Student · Automotive, HPDC & CAD Automation  
+[Portfolio (`mrhidir.com.tr`)](https://mrhidir.com.tr) · [LinkedIn](https://www.linkedin.com/in/ahmet-hidir-1266a7262) · [GitHub (`@HoraciaHidir`)](https://github.com/HoraciaHidir)

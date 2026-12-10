@@ -199,3 +199,8 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ## 8. Lisans
 
 Bu proje [MIT Lisansı](LICENSE) altında lisanslanmıştır. SOLIDWORKS® ve `SolidWorks.Interop.*.dll` dosyaları Dassault Systèmes'e aittir; bu repoya dahil edilmez ve kurulum sırasında kullanıcının kendi yerel SOLIDWORKS kurulumundan alınır.
+
+## 9. Geliştirici
+
+**Ahmet Hıdır** — Makine Mühendisliği Öğrencisi · Otomotiv, HPDC & CAD Otomasyonu  
+[Portföy (`mrhidir.com.tr`)](https://mrhidir.com.tr) · [LinkedIn](https://www.linkedin.com/in/ahmet-hidir-1266a7262) · [GitHub (`@HoraciaHidir`)](https://github.com/HoraciaHidir)
