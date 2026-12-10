@@ -3,6 +3,7 @@
   "name": "solidworks-mcp",
   "displayName": "SolidWorks Autonomous CAD",
   "version": "4.0.0",
+  "license": "MIT",
   "description": "Natural-language SolidWorks 3D CAD engineering agent controlling local SolidWorks via official COM/API with 23 MCP tools.",
   "suggestedPrompts": [
     "Yeni bir parça aç, Ön Düzlem'de 50x50 mm kare çiz, 50 mm ekstrüze et ve boyutları doğrula",

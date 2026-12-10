@@ -126,3 +126,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -RefreshInterop
 # Antigravity kurulumunu kaldırma:
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
+
+---
+
+## 6. Lisans
+
+Bu proje [MIT Lisansı](LICENSE) altında lisanslanmıştır. SOLIDWORKS® ve `SolidWorks.Interop.*.dll` dosyaları Dassault Systèmes'e aittir; bu repoya dahil edilmez ve kurulum sırasında kullanıcının kendi yerel SOLIDWORKS kurulumundan alınır.
+
