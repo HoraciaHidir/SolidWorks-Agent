@@ -9,5 +9,5 @@ Bu çalışma alanında doğal dil ile gerçek bir yerel SolidWorks oturumunu ko
    - Mevcut CAD dosyalarının üzerine varsayılan olarak yazılmaz (`overwrite: false`).
    - Göreli dosya adları varsayılan olarak çalışma dizinindeki `output/` klasörüne kaydedilir.
 4. **Araç Çağrısı:**
-   - MCP araçları doğrudan `solidworks-mcp` üzerinden veya terminalde `.\bin\SolidWorksMcpServer.exe --cli <tool_name> '<json_args>'` komutuyla çalıştırılabilir.
+   - MCP araçları doğrudan `solidworks-mcp` üzerinden veya terminalde `.\bin\SolidWorksMcpServer.exe --cli-file <tool_name> <args.json>` (`--cli-b64` / `--cli <tool_name> '<json>'`) komutuyla çalıştırılabilir.
    - Detaylı modelleme, montaj, montaj ilişkileri (mate), çakışma testi ve doğrulama kuralları için `solidworks-autonomous-cad` skill'ini kullanın.

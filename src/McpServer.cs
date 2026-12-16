@@ -1,17 +1,29 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace SolidWorksMcp
 {
     public class McpServer
     {
+        private sealed class PendingRpcMessage
+        {
+            public string Json;
+            public bool UseContentLength;
+        }
+
         private readonly SolidWorksController _controller;
         private readonly JavaScriptSerializer _json;
+        private readonly object _stateLock = new object();
+        private readonly ConcurrentDictionary<string, bool> _cancelledRequestIds = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        private string _activeRequestId;
 
         public McpServer(SolidWorksController controller)
         {
@@ -22,25 +34,19 @@ namespace SolidWorksMcp
             };
         }
 
-        public void RunStdioLoop()
+        private static string NormalizeIdKey(object id)
         {
-            Logger.Info("SolidWorks MCP Server started in Stdio mode.");
-            Stream inputStream = Console.OpenStandardInput();
-            Stream outputStream = Console.OpenStandardOutput();
-            StreamReader reader = new StreamReader(inputStream, new UTF8Encoding(false));
-            StreamWriter writer = new StreamWriter(outputStream, new UTF8Encoding(false))
-            {
-                AutoFlush = true,
-                NewLine = "\n"
-            };
+            return id == null ? null : Convert.ToString(id, CultureInfo.InvariantCulture);
+        }
 
+        private PendingRpcMessage ReadNextRpcMessage(StreamReader reader)
+        {
             while (true)
             {
                 string line = reader.ReadLine();
                 if (line == null)
                 {
-                    Logger.Info("Stdin EOF reached. Exiting MCP server loop.");
-                    break;
+                    return null;
                 }
 
                 string trimmed = line.Trim();
@@ -49,13 +55,11 @@ namespace SolidWorksMcp
                     continue;
                 }
 
-                // Support both newline-delimited JSON (standard MCP stdio) and Content-Length headers
                 bool useContentLengthHeader = false;
                 if (trimmed.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                 {
                     useContentLengthHeader = true;
                     int contentLength = int.Parse(trimmed.Substring("Content-Length:".Length).Trim(), CultureInfo.InvariantCulture);
-                    // Read until blank line
                     while (!string.IsNullOrEmpty(reader.ReadLine()))
                     {
                     }
@@ -70,10 +74,106 @@ namespace SolidWorksMcp
                     trimmed = new string(buf, 0, readTotal);
                 }
 
-                string responseJson = ProcessJsonRpcMessage(trimmed);
+                return new PendingRpcMessage
+                {
+                    Json = trimmed,
+                    UseContentLength = useContentLengthHeader
+                };
+            }
+        }
+
+        private bool TryHandleCancellationNotification(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson) || rawJson.IndexOf("notifications/cancelled", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
+            try
+            {
+                var msg = _json.Deserialize<Dictionary<string, object>>(rawJson);
+                if (msg == null) return false;
+                string method = msg.ContainsKey("method") ? Convert.ToString(msg["method"]) : "";
+                if (!string.Equals(method, "notifications/cancelled", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                var @params = msg.ContainsKey("params") ? msg["params"] as Dictionary<string, object> : null;
+                string reqIdKey = (@params != null && @params.ContainsKey("requestId")) ? NormalizeIdKey(@params["requestId"]) : null;
+                string reason = (@params != null && @params.ContainsKey("reason")) ? Convert.ToString(@params["reason"]) : "";
+                Logger.Warn("MCP Cancellation received (requestId=" + (reqIdKey ?? "*") + ", reason=" + reason + ").");
+
+                if (!string.IsNullOrEmpty(reqIdKey))
+                {
+                    _cancelledRequestIds[reqIdKey] = true;
+                }
+                lock (_stateLock)
+                {
+                    if (string.IsNullOrEmpty(reqIdKey) || string.Equals(_activeRequestId, reqIdKey, StringComparison.Ordinal))
+                    {
+                        _controller.RequestCancel();
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void RunStdioLoop()
+        {
+            Logger.Info("SolidWorks MCP Server started in Stdio mode (async reader + cancellation enabled).");
+            Stream inputStream = Console.OpenStandardInput();
+            Stream outputStream = Console.OpenStandardOutput();
+            StreamReader reader = new StreamReader(inputStream, new UTF8Encoding(false));
+            StreamWriter writer = new StreamWriter(outputStream, new UTF8Encoding(false))
+            {
+                AutoFlush = true,
+                NewLine = "\n"
+            };
+
+            var queue = new BlockingCollection<PendingRpcMessage>();
+            var readerThread = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    while (true)
+                    {
+                        PendingRpcMessage incoming = ReadNextRpcMessage(reader);
+                        if (incoming == null)
+                        {
+                            Logger.Info("Stdin EOF reached. Exiting MCP server loop.");
+                            _controller.RequestCancel();
+                            break;
+                        }
+                        if (TryHandleCancellationNotification(incoming.Json))
+                        {
+                            continue;
+                        }
+                        queue.Add(incoming);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("Stdio reader thread failed", ex);
+                    _controller.RequestCancel();
+                }
+                finally
+                {
+                    try { queue.CompleteAdding(); } catch { }
+                }
+            }));
+            readerThread.IsBackground = true;
+            readerThread.Name = "McpStdinReader";
+            readerThread.Start();
+
+            foreach (PendingRpcMessage pending in queue.GetConsumingEnumerable())
+            {
+                string responseJson = ProcessJsonRpcMessage(pending.Json);
                 if (!string.IsNullOrEmpty(responseJson))
                 {
-                    if (useContentLengthHeader)
+                    if (pending.UseContentLength)
                     {
                         int byteCount = Encoding.UTF8.GetByteCount(responseJson);
                         writer.Write("Content-Length: " + byteCount + "\r\n\r\n" + responseJson);
@@ -90,6 +190,7 @@ namespace SolidWorksMcp
         public string ProcessJsonRpcMessage(string rawJson)
         {
             object id = null;
+            string idKey = null;
             try
             {
                 var msg = _json.Deserialize<Dictionary<string, object>>(rawJson);
@@ -99,15 +200,34 @@ namespace SolidWorksMcp
                 }
 
                 bool hasId = msg.TryGetValue("id", out id);
+                idKey = hasId ? NormalizeIdKey(id) : null;
                 string method = msg.ContainsKey("method") ? Convert.ToString(msg["method"]) : "";
                 var @params = msg.ContainsKey("params") ? msg["params"] as Dictionary<string, object> : null;
 
-                Logger.Info("MCP Request: method=" + method + (hasId ? ", id=" + id : " (notification)"));
+                string toolDetail = "";
+                if (string.Equals(method, "tools/call", StringComparison.OrdinalIgnoreCase) && @params != null && @params.ContainsKey("name"))
+                {
+                    toolDetail = " (" + Convert.ToString(@params["name"]) + ")";
+                }
+                Logger.Info("MCP Request: method=" + method + toolDetail + (hasId ? ", id=" + idKey : " (notification)"));
 
                 // Notifications (no id) do not receive a JSON-RPC response
                 if (!hasId || method.StartsWith("notifications/", StringComparison.OrdinalIgnoreCase))
                 {
                     return null;
+                }
+
+                bool preCancelled;
+                if (!string.IsNullOrEmpty(idKey) && _cancelledRequestIds.TryRemove(idKey, out preCancelled) && preCancelled)
+                {
+                    Logger.Warn("Skipping pre-cancelled queued MCP request id=" + idKey + toolDetail);
+                    return BuildErrorResponse(id, -32800, "Request cancelled by client.");
+                }
+
+                lock (_stateLock)
+                {
+                    _activeRequestId = idKey;
+                    _controller.ResetCancel();
                 }
 
                 object resultObj;
@@ -132,7 +252,7 @@ namespace SolidWorksMcp
                                 "serverInfo", new Dictionary<string, object>
                                 {
                                     { "name", "solidworks-mcp-server" },
-                                    { "version", "1.0.0" }
+                                    { "version", "1.0.1" }
                                 }
                             }
                         };
@@ -177,6 +297,19 @@ namespace SolidWorksMcp
             {
                 Logger.Error("Error processing JSON-RPC message", ex);
                 return BuildErrorResponse(id, -32603, ex.Message);
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    _activeRequestId = null;
+                    _controller.ResetCancel();
+                }
+                if (!string.IsNullOrEmpty(idKey))
+                {
+                    bool dummy;
+                    _cancelledRequestIds.TryRemove(idKey, out dummy);
+                }
             }
         }
 
@@ -229,7 +362,9 @@ namespace SolidWorksMcp
                     bool reverse = GetBool(args, "reverse_direction", false);
                     bool merge = GetBool(args, "merge", true);
                     double draftDeg = GetDouble(args, "draft_angle_deg", 0.0);
-                    return _controller.ExtrudeSketch(depthMm, sketchName, direction, reverse, merge, draftDeg, false);
+                    string featName = GetString(args, "feature_name", null);
+                    string targetBodyScope = GetString(args, "target_body_scope", null);
+                    return _controller.ExtrudeSketch(depthMm, sketchName, direction, reverse, merge, draftDeg, false, featName, targetBodyScope);
                 }
 
                 case "cut_extrude_sketch":
@@ -239,7 +374,8 @@ namespace SolidWorksMcp
                     string direction = GetString(args, "direction", "blind");
                     bool reverse = GetBool(args, "reverse_direction", false);
                     double draftDeg = GetDouble(args, "draft_angle_deg", 0.0);
-                    return _controller.ExtrudeSketch(depthMm, sketchName, direction, reverse, true, draftDeg, true);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.ExtrudeSketch(depthMm, sketchName, direction, reverse, true, draftDeg, true, featName);
                 }
 
                 case "revolve_sketch":
@@ -248,7 +384,8 @@ namespace SolidWorksMcp
                     string axisName = GetString(args, "axis_name", null);
                     double angleDeg = GetDouble(args, "angle_deg", 360.0);
                     bool merge = GetBool(args, "merge", true);
-                    return _controller.RevolveSketch(sketchName, axisName, angleDeg, merge);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.RevolveSketch(sketchName, axisName, angleDeg, merge, featName);
                 }
 
                 case "add_fillet":
@@ -256,7 +393,8 @@ namespace SolidWorksMcp
                     double radiusMm = GetDouble(args, "radius_mm", 0.0);
                     List<double[]> edgeCoords = GetPoints3DList(args, "edge_coordinates");
                     bool selectAllSharp = GetBool(args, "select_all_sharp_edges", false);
-                    return _controller.AddFillet(radiusMm, edgeCoords, selectAllSharp);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.AddFillet(radiusMm, edgeCoords, selectAllSharp, featName);
                 }
 
                 case "create_reference_plane":
@@ -302,7 +440,8 @@ namespace SolidWorksMcp
                     bool closed = GetBool(args, "closed", false);
                     bool keepTangency = GetBool(args, "keep_tangency", true);
                     List<string> guides = GetStringList(args, "guide_curves");
-                    return _controller.LoftSections(sketchNames, merge, closed, keepTangency, guides);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.LoftSections(sketchNames, merge, closed, keepTangency, guides, featName);
                 }
 
                 case "sweep_profile":
@@ -312,7 +451,8 @@ namespace SolidWorksMcp
                     bool merge = GetBool(args, "merge", true);
                     bool keepTangency = GetBool(args, "keep_tangency", false);
                     double twistDeg = GetDouble(args, "twist_angle_deg", 0.0);
-                    return _controller.SweepProfile(profileSk, pathSk, merge, keepTangency, twistDeg);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.SweepProfile(profileSk, pathSk, merge, keepTangency, twistDeg, featName);
                 }
 
                 case "export_document":
@@ -324,7 +464,7 @@ namespace SolidWorksMcp
 
                 case "inspect_feature_tree":
                 {
-                    bool forceRebuild = GetBool(args, "force_rebuild", true);
+                    bool forceRebuild = GetBool(args, "force_rebuild", false);
                     double? expX = GetNullableDouble(args, "expected_width_x_mm");
                     double? expY = GetNullableDouble(args, "expected_height_y_mm");
                     double? expZ = GetNullableDouble(args, "expected_depth_z_mm");
@@ -428,6 +568,239 @@ namespace SolidWorksMcp
                         removeAppearance, docPath, saveAfter);
                 }
 
+                case "create_world_polygon_sketch":
+                {
+                    string plane = GetString(args, "plane", "Front");
+                    List<double[]> pts3D = GetPoints4DList(args, "points");
+                    bool closed = GetBool(args, "closed", true);
+                    string sketchName = GetString(args, "sketch_name", null);
+                    double[] circleCenter = GetDoubleArray(args, "circle_center_mm");
+                    double circleDia = GetDouble(args, "circle_diameter_mm", 0.0);
+                    double[] clStart = GetDoubleArray(args, "centerline_start_mm");
+                    double[] clEnd = GetDoubleArray(args, "centerline_end_mm");
+                    double[] ellCenter = GetDoubleArray(args, "ellipse_center_mm");
+                    double[] ellMajor = GetDoubleArray(args, "ellipse_major_point_mm");
+                    double[] ellMinor = GetDoubleArray(args, "ellipse_minor_point_mm");
+                    List<double[]> lines3D = GetLines3DList(args, "lines");
+                    List<double[]> arcs3D = GetArcs3DList(args, "arcs");
+                    List<List<double[]>> polygons3D = GetPolygons4DList(args, "polygons");
+                    return _controller.CreateWorldPolygonSketch(
+                        plane, pts3D, closed, sketchName, circleCenter, circleDia, clStart, clEnd,
+                        ellCenter, ellMajor, ellMinor, lines3D, arcs3D, polygons3D);
+                }
+
+                case "create_3d_line_sketch":
+                {
+                    double[] startMm = GetDoubleArray(args, "start_mm");
+                    double[] endMm = GetDoubleArray(args, "end_mm");
+                    bool construction = GetBool(args, "construction", false);
+                    string sketchName = GetString(args, "sketch_name", null);
+                    return _controller.Create3DLineSketch(startMm, endMm, construction, sketchName);
+                }
+
+                case "create_plane_from_points":
+                {
+                    double[] originMm = GetDoubleArray(args, "origin_mm");
+                    double[] targetMm = GetDoubleArray(args, "normal_target_mm");
+                    double[] normalDir = GetDoubleArray(args, "normal_dir");
+                    string planeName = GetString(args, "plane_name", null);
+                    return _controller.CreatePlaneFromPoints(originMm, targetMm, normalDir, planeName);
+                }
+
+                case "mirror_features":
+                {
+                    string mirrorPlane = GetString(args, "mirror_plane", "Right");
+                    List<string> featureNames = GetStringList(args, "feature_names");
+                    List<string> bodyNames = GetStringList(args, "body_names");
+                    bool geomPat = GetBool(args, "geometry_pattern", false);
+                    bool merge = GetBool(args, "merge", true);
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.MirrorFeatures(mirrorPlane, featureNames, bodyNames, geomPat, merge, featName);
+                }
+
+                case "rename_feature":
+                {
+                    string currentName = GetString(args, "current_name", null);
+                    string newName = GetString(args, "new_name", null);
+                    return _controller.RenameFeature(currentName, newName);
+                }
+
+                case "delete_feature":
+                {
+                    List<string> featNames = GetStringList(args, "feature_names");
+                    string singleFeat = GetString(args, "feature_name", null);
+                    if (featNames.Count == 0 && !string.IsNullOrWhiteSpace(singleFeat)) featNames.Add(singleFeat.Trim());
+                    bool delAbsorbed = GetBool(args, "delete_absorbed", true);
+                    bool delChildren = GetBool(args, "delete_children", false);
+                    return _controller.DeleteFeatures(featNames, delAbsorbed, delChildren);
+                }
+
+                case "list_bodies":
+                {
+                    return _controller.ListBodies();
+                }
+
+                case "combine_bodies":
+                {
+                    string op = GetString(args, "operation", "subtract");
+                    string mainBody = GetString(args, "main_body", null);
+                    List<string> toolBodies = GetStringList(args, "tool_bodies");
+                    string featName = GetString(args, "feature_name", null);
+                    return _controller.CombineBodies(op, mainBody, toolBodies, featName);
+                }
+
+                case "fillet_edges_safe":
+                {
+                    double radiusMm = GetDouble(args, "radius_mm", 0.0);
+                    List<double[]> edgeCoords = GetPoints3DList(args, "edge_coordinates");
+                    bool selectAllSharp = GetBool(args, "select_all_sharp_edges", false);
+                    double[] minXyz = GetDoubleArray(args, "min_xyz_mm");
+                    double[] maxXyz = GetDoubleArray(args, "max_xyz_mm");
+                    double minAng = GetDouble(args, "min_angle_deg", 0.0);
+                    double maxAng = GetDouble(args, "max_angle_deg", 180.0);
+                    double minLen = GetDouble(args, "min_edge_length_mm", 0.0);
+                    List<double> fbRadii = GetDoubleList(args, "fallback_radii_mm");
+                    bool perEdgeFb = GetBool(args, "per_edge_fallback", true);
+                    double maxSecs = GetDouble(args, "max_seconds", 45.0);
+                    return _controller.FilletEdgesSafe(radiusMm, edgeCoords, selectAllSharp, minXyz, maxXyz, minAng, maxAng, minLen, fbRadii, perEdgeFb, maxSecs);
+                }
+
+                case "inspect_cfd_geometry":
+                {
+                    double minEdge = GetDouble(args, "min_edge_threshold_mm", 5.0);
+                    double minArea = GetDouble(args, "min_face_area_threshold_mm2", 25.0);
+                    double acuteAng = GetDouble(args, "acute_angle_threshold_deg", 45.0);
+                    bool forceRebuild = GetBool(args, "force_rebuild", false);
+                    bool includeCheck3 = GetBool(args, "include_check3", true);
+                    bool includeDihedral = GetBool(args, "include_dihedral_angles", true);
+                    int maxItems = (int)Math.Round(GetDouble(args, "max_items", 200.0));
+                    bool includePlanarAndSplit = GetBool(args, "include_planar_and_split_faces", false);
+                    return _controller.InspectCfdGeometry(minEdge, minArea, acuteAng, forceRebuild, includeCheck3, includeDihedral, maxItems, includePlanarAndSplit);
+                }
+
+                case "capture_views":
+                {
+                    string outDir = GetString(args, "output_dir", null);
+                    string prefix = GetString(args, "prefix", "view");
+                    List<string> views = GetStringList(args, "views");
+                    int w = (int)Math.Round(GetDouble(args, "width", 1400.0));
+                    int h = (int)Math.Round(GetDouble(args, "height", 950.0));
+                    return _controller.CaptureViews(outDir, prefix, views, w, h);
+                }
+
+                case "hide_ref_geometry":
+                {
+                    return _controller.HideReferenceGeometry();
+                }
+
+                case "inspect_faces":
+                {
+                    double minArea = GetDouble(args, "min_area_mm2", 0.0);
+                    string surfFilter = GetString(args, "surface_type", null);
+                    string featFilter = GetString(args, "feature_name_contains", null);
+                    double[] normFilter = GetDoubleArray(args, "normal_filter");
+                    double minDot = GetDouble(args, "min_normal_dot", 0.5);
+                    double[] bMin = GetDoubleArray(args, "bbox_min_mm");
+                    double[] bMax = GetDoubleArray(args, "bbox_max_mm");
+                    bool incSamples = GetBool(args, "include_samples", false);
+                    bool incTess = GetBool(args, "include_tess", false);
+                    return _controller.InspectFaces(minArea, surfFilter, featFilter, normFilter, minDot, bMin, bMax, incSamples, incTess);
+                }
+
+                case "split_line_project":
+                {
+                    string skName = GetString(args, "sketch_name", null);
+                    List<double[]> facePts = GetPoints3DList(args, "face_points_mm");
+                    List<int> faceIdxs = GetIntList(args, "face_indices");
+                    bool singleDir = GetBool(args, "single_direction", true);
+                    bool? flipDir = GetNullableBool(args, "flip_direction");
+                    string featName = GetString(args, "feature_name", null);
+                    double maxDist = GetDouble(args, "max_face_dist_mm", 15.0);
+                    return _controller.SplitLineProject(skName, facePts, faceIdxs, singleDir, flipDir, featName, maxDist);
+                }
+
+                case "inspect_shell_profile":
+                {
+                    int faceIdx = (int)Math.Round(GetDouble(args, "face_index", 0.0));
+                    double binSize = GetDouble(args, "bin_size_mm", 100.0);
+                    string bodyName = GetString(args, "body_name", null);
+                    string axis = GetString(args, "axis", "x");
+                    double? bandMin = GetNullableDouble(args, "band_min_mm");
+                    double? bandMax = GetNullableDouble(args, "band_max_mm");
+                    double crestOff = GetDouble(args, "crest_offset_mm", 25.0);
+                    string loftFeat = GetString(args, "loft_feature_name", null);
+                    return _controller.InspectShellProfile(faceIdx, binSize, bodyName, axis, bandMin, bandMax, crestOff, loftFeat);
+                }
+
+                case "inspect_sketch":
+                {
+                    string skName = GetString(args, "sketch_name", null);
+                    return _controller.InspectSketch(skName);
+                }
+
+                case "replace_sketch_polygon":
+                {
+                    string skName = GetString(args, "sketch_name", null);
+                    List<double[]> pts3D = GetPoints4DList(args, "points");
+                    bool closed = GetBool(args, "closed", true);
+                    return _controller.ReplaceSketchPolygon(skName, pts3D, closed);
+                }
+
+                case "thicken_face_to_solid_body":
+                {
+                    double? fIdxD = GetNullableDouble(args, "face_index");
+                    int? fIdx = fIdxD.HasValue ? (int?)Math.Round(fIdxD.Value) : null;
+                    double[] fPt = GetDoubleArray(args, "face_point_mm");
+                    string featFilter = GetString(args, "feature_name_filter", null);
+                    double thickMm = GetDouble(args, "thickness_mm", 5.0);
+                    string bName = GetString(args, "body_name", null);
+                    string offName = GetString(args, "offset_feature_name", null);
+                    int srcIdx = (int)Math.Round(GetDouble(args, "source_body_index", 0.0));
+                    double maxDist = GetDouble(args, "max_face_dist_mm", 20.0);
+                    return _controller.ThickenFaceToSolidBody(fIdx, fPt, featFilter, thickMm, bName, offName, srcIdx, maxDist);
+                }
+
+                case "check_part_body_interference":
+                {
+                    string mainName = GetString(args, "main_body_name", null);
+                    return _controller.CheckPartBodyInterference(mainName);
+                }
+
+                case "audit_cad_model":
+                {
+                    string stepPath = GetString(args, "step_file_path", null);
+                    bool incCheck3 = GetBool(args, "include_check3", true);
+                    bool incMesh = GetBool(args, "include_mesh_enemies", true);
+                    List<string> splitFeats = GetStringList(args, "split_feature_names");
+                    string primaryName = GetString(args, "primary_body_name", null);
+                    List<string> contactNames = GetStringList(args, "contact_body_names");
+                    double bboxTol = GetDouble(args, "bbox_tolerance_mm", 0.05);
+                    return _controller.AuditCadModel(stepPath, incCheck3, incMesh, splitFeats, primaryName, contactNames, bboxTol);
+                }
+
+                case "extrude_face_convert_entities":
+                {
+                    string featFilter = GetString(args, "feature_name_filter", null);
+                    double[] fPt = GetDoubleArray(args, "face_point_mm");
+                    double maxArea = GetDouble(args, "max_face_area_mm2", 15000.0);
+                    double depthMm = GetDouble(args, "depth_mm", 10.0);
+                    string bodyScope = GetString(args, "target_body_scope", "largest");
+                    string skName = GetString(args, "sketch_name", null);
+                    string fName = GetString(args, "feature_name", null);
+                    bool ensurePos = GetBool(args, "ensure_positive_volume_delta", true);
+                    return _controller.ExtrudeFaceConvertEntities(featFilter, fPt, maxArea, depthMm, bodyScope, skName, fName, ensurePos);
+                }
+
+                case "delete_face_patch":
+                {
+                    List<int> fIdxs = GetIntList(args, "face_indices");
+                    string featFilter = GetString(args, "feature_name_filter", null);
+                    string bodyScope = GetString(args, "target_body_scope", "largest");
+                    int opt = (int)Math.Round(GetDouble(args, "option", 1.0));
+                    string newName = GetString(args, "feature_name", null);
+                    return _controller.DeleteFacePatch(fIdxs, featFilter, bodyScope, opt, newName);
+                }
+
                 default:
                     throw new ArgumentException("Bilinmeyen MCP araci (tool): " + toolName);
             }
@@ -442,12 +815,15 @@ namespace SolidWorksMcp
 
             string toolName = Convert.ToString(@params["name"]);
             var args = @params.ContainsKey("arguments") ? @params["arguments"] as Dictionary<string, object> : new Dictionary<string, object>();
+            Stopwatch sw = Stopwatch.StartNew();
+            Logger.Info("MCP Tool start: " + toolName);
 
             try
             {
                 Dictionary<string, object> toolOutput = ExecuteToolDirect(toolName, args);
                 UpdateHudAfterTool(toolName, toolOutput);
                 string serialized = _json.Serialize(toolOutput);
+                Logger.Info("MCP Tool finished: " + toolName + " (" + sw.ElapsedMilliseconds + " ms, chars=" + serialized.Length + ")");
                 return new Dictionary<string, object>
                 {
                     {
@@ -465,7 +841,7 @@ namespace SolidWorksMcp
             }
             catch (Exception ex)
             {
-                Logger.Error("Tool execution failed for '" + toolName + "'", ex);
+                Logger.Error("Tool execution failed for '" + toolName + "' after " + sw.ElapsedMilliseconds + " ms", ex);
                 CadHudOverlay.UpdateStatus(
                     "HATA",
                     "İşlem hatası: " + toolName,
@@ -475,6 +851,7 @@ namespace SolidWorksMcp
                 {
                     { "success", false },
                     { "tool", toolName },
+                    { "elapsed_ms", sw.ElapsedMilliseconds },
                     { "error_type", ex.GetType().Name },
                     { "error_message", ex.Message }
                 };
@@ -601,6 +978,72 @@ namespace SolidWorksMcp
                 case "set_feature_appearance":
                     doneLabel = "Görünüm güncellendi (" + GetString(output, "updated_face_count", "0") + " yüz)";
                     break;
+                case "create_world_polygon_sketch":
+                    doneLabel = "3B dünya eskizi tamamlandı: " + GetString(output, "sketch_name", "");
+                    break;
+                case "create_3d_line_sketch":
+                    doneLabel = "3B çizgi eskizi: " + GetString(output, "sketch_name", "");
+                    break;
+                case "create_plane_from_points":
+                    doneLabel = "Nokta referans düzlemi: " + GetString(output, "plane_name", "");
+                    break;
+                case "mirror_features":
+                    doneLabel = "Aynalama tamamlandı: " + GetString(output, "feature_name", "");
+                    break;
+                case "rename_feature":
+                    doneLabel = "Unsur yeniden adlandırıldı: " + GetString(output, "new_name", "");
+                    break;
+                case "delete_feature":
+                    doneLabel = "Unsurlar silindi (" + GetString(output, "deleted_count", "0") + " adet)";
+                    break;
+                case "list_bodies":
+                    doneLabel = "Gövdeler listelendi (" + GetString(output, "solid_body_count", "0") + " katı)";
+                    break;
+                case "combine_bodies":
+                    doneLabel = "Boolean (" + GetString(output, "operation", "") + ") tamamlandı";
+                    break;
+                case "fillet_edges_safe":
+                    doneLabel = "Güvenli radyus: " + GetString(output, "succeeded_count", "0") + "/" + GetString(output, "matched_count", "0") + " kenar";
+                    break;
+                case "inspect_cfd_geometry":
+                    doneLabel = "CFD B-Rep denetimi (" + GetString(output, "total_faults", "0") + " Check3 hatası)";
+                    break;
+                case "capture_views":
+                    doneLabel = "Görünümler kaydedildi (" + GetString(output, "captured_count", "0") + " PNG)";
+                    break;
+                case "hide_ref_geometry":
+                    doneLabel = "Referans düzlem ve eskizler gizlendi";
+                    break;
+                case "inspect_faces":
+                    doneLabel = "Yüzey analizi: " + GetString(output, "matched_face_count", "0") + " yüzey";
+                    break;
+                case "split_line_project":
+                    doneLabel = "Split Line projeksiyonu: " + GetString(output, "feature_name", "");
+                    break;
+                case "inspect_shell_profile":
+                    doneLabel = "Kesit profili (" + GetString(output, "axis", "x").ToUpperInvariant() + " ekseni)";
+                    break;
+                case "inspect_sketch":
+                    doneLabel = "Eskiz segmentleri okundu: " + GetString(output, "sketch_name", "");
+                    break;
+                case "replace_sketch_polygon":
+                    doneLabel = "Eskiz poligonu güncellendi: " + GetString(output, "sketch_name", "");
+                    break;
+                case "thicken_face_to_solid_body":
+                    doneLabel = "Kalınlaştırma gövdesi: " + GetString(output, "body_name", "");
+                    break;
+                case "check_part_body_interference":
+                    doneLabel = "Parça girişim testi: " + GetString(output, "interfering_pair_count", "0") + " çakışma";
+                    break;
+                case "audit_cad_model":
+                    doneLabel = "CAD model denetimi: " + GetString(output, "total_check3_faults", "0") + " hata";
+                    break;
+                case "extrude_face_convert_entities":
+                    doneLabel = "Yüzey Convert+Extrude: " + GetString(output, "feature_name", "");
+                    break;
+                case "delete_face_patch":
+                    doneLabel = "Yüzey silme/yama: " + GetString(output, "feature_name", "");
+                    break;
                 default:
                     doneLabel = toolName + " tamamlandı";
                     break;
@@ -719,7 +1162,9 @@ namespace SolidWorksMcp
                                 { "direction", Prop("string", "Sonlandirma kosulu: 'blind' (kor) veya 'midplane' (orta duzlem). Varsayilan: 'blind'.") },
                                 { "reverse_direction", Prop("boolean", "Ekstruzyon yonunu ters cevir (varsayilan: false).") },
                                 { "merge", Prop("boolean", "Mevcut kati govdelerle birlestir (varsayilan: true).") },
-                                { "draft_angle_deg", Prop("number", "Draft acisi (derece cinsinden, varsayilan: 0).") }
+                                { "draft_angle_deg", Prop("number", "Draft acisi (derece cinsinden, varsayilan: 0).") },
+                                { "feature_name", Prop("string", "Olusturulan ekstruzyon unsuruna atanacak ad (opsiyonel).") },
+                                { "target_body_scope", Prop("string", "Cok govdeli parcada birlestirme kapsami: govde adi, 'largest' veya bos birakilirsa otomatik (opsiyonel).") }
                             }
                         },
                         { "required", new string[] { "depth_mm" } }
@@ -743,7 +1188,8 @@ namespace SolidWorksMcp
                                 { "sketch_name", Prop("string", "Kesme yapilacak cizim adi (opsiyonel).") },
                                 { "direction", Prop("string", "'blind', 'through_all' veya 'midplane'. Varsayilan: 'blind'.") },
                                 { "reverse_direction", Prop("boolean", "Kesme yonunu ters cevir (varsayilan: false).") },
-                                { "draft_angle_deg", Prop("number", "Draft acisi (derece, varsayilan: 0).") }
+                                { "draft_angle_deg", Prop("number", "Draft acisi (derece, varsayilan: 0).") },
+                                { "feature_name", Prop("string", "Olusturulan kesme unsuruna atanacak ad (opsiyonel).") }
                             }
                         },
                         { "required", new string[] { "depth_mm" } }
@@ -763,7 +1209,7 @@ namespace SolidWorksMcp
                         {
                             "properties", new Dictionary<string, object>
                             {
-                                { "force_rebuild", Prop("boolean", "Denetim oncesi modeli yeniden olustur (ForceRebuild3, varsayilan: true).") },
+                                { "force_rebuild", Prop("boolean", "Denetim oncesi modeli yeniden olustur (ForceRebuild3, varsayilan: false; hizli salt-okunur denetim icin false birakin).") },
                                 { "expected_width_x_mm", Prop("number", "Dogrulanacak beklenen X boyutu (mm, opsiyonel).") },
                                 { "expected_height_y_mm", Prop("number", "Dogrulanacak beklenen Y boyutu (mm, opsiyonel).") },
                                 { "expected_depth_z_mm", Prop("number", "Dogrulanacak beklenen Z boyutu (mm, opsiyonel).") },
@@ -1051,7 +1497,8 @@ namespace SolidWorksMcp
                                 { "sketch_name", Prop("string", "Dondurulecek cizim adi. Bos birakilirsa en son/aktif cizim otomatik secilir.") },
                                 { "axis_name", Prop("string", "Dondurme ekseni adi (RefAxis orn: 'Axis1', cizim ekseni orn: 'Line4@Çizim1'). Bos birakilirsa skec icindeki ilk centerline kullanilir.") },
                                 { "angle_deg", Prop("number", "Dondurme acisi (derece, varsayilan: 360.0).") },
-                                { "merge", Prop("boolean", "Mevcut kati govdelerle birlestir (varsayilan: true).") }
+                                { "merge", Prop("boolean", "Mevcut kati govdelerle birlestir (varsayilan: true).") },
+                                { "feature_name", Prop("string", "Olusturulan unsurun adi (opsiyonel).") }
                             }
                         }
                     }
@@ -1087,7 +1534,8 @@ namespace SolidWorksMcp
                                         }
                                     }
                                 },
-                                { "select_all_sharp_edges", Prop("boolean", "Tum keskin (teget olmayan) kati model kenarlarini otomatik sec ve radyus uygula (varsayilan: false).") }
+                                { "select_all_sharp_edges", Prop("boolean", "Tum keskin (teget olmayan) kati model kenarlarini otomatik sec ve radyus uygula (varsayilan: false).") },
+                                { "feature_name", Prop("string", "Olusturulan radyus unsuruna atanacak ad (opsiyonel).") }
                             }
                         },
                         { "required", new string[] { "radius_mm" } }
@@ -1217,7 +1665,8 @@ namespace SolidWorksMcp
                                         { "description", "Istege bagli kilavuz egrisi eskizi adlari listesi." },
                                         { "items", new Dictionary<string, object> { { "type", "string" } } }
                                     }
-                                }
+                                },
+                                { "feature_name", Prop("string", "Olusturulan Loft unsuruna atanacak ad (opsiyonel).") }
                             }
                         },
                         { "required", new string[] { "sketch_names" } }
@@ -1241,7 +1690,8 @@ namespace SolidWorksMcp
                                 { "path_sketch", Prop("string", "Supurme yolu eskizinin adi.") },
                                 { "merge", Prop("boolean", "Mevcut kati govdelerle birlestir (varsayilan: true).") },
                                 { "keep_tangency", Prop("boolean", "Tegetligi koru (varsayilan: false).") },
-                                { "twist_angle_deg", Prop("number", "Yol boyunca burulma acisi (derece, varsayilan: 0.0).") }
+                                { "twist_angle_deg", Prop("number", "Yol boyunca burulma acisi (derece, varsayilan: 0.0).") },
+                                { "feature_name", Prop("string", "Olusturulan Sweep unsuruna atanacak ad (opsiyonel).") }
                             }
                         },
                         { "required", new string[] { "profile_sketch", "path_sketch" } }
@@ -1270,7 +1720,339 @@ namespace SolidWorksMcp
                 }
             });
 
+            tools.Add(MakeToolDef("create_world_polygon_sketch",
+                "3D dunya koordinatlarinda ([x,y,z,r], daire, elips, dogru, yay, coklu dongu) analitik eskiz olusturur.",
+                new Dictionary<string, object>
+                {
+                    { "plane", Prop("string", "Hedef duzlem adi (varsayilan: 'Front').") },
+                    { "points", PropPointList("3B dunya koordinatinda poligon noktalari: [[x, y, z], ...] veya kose radyuslu [[x, y, z, r_mm], ...].", 3, 4) },
+                    { "polygons", new Dictionary<string, object> { { "type", "array" }, { "description", "Birden fazla kapali poligon dongusu listesi." }, { "items", PropPointList("Poligon nokta dizisi.", 3, 4) } } },
+                    { "closed", Prop("boolean", "Poligon konturunu kapat (varsayilan: true).") },
+                    { "sketch_name", Prop("string", "Olusturulacak eskize atanacak ad (opsiyonel).") },
+                    { "circle_center_mm", PropNumVec3("Daire merkezi [x, y, z] (mm).") },
+                    { "circle_diameter_mm", Prop("number", "Daire capi (mm).") },
+                    { "centerline_start_mm", PropNumVec3("Yardimci eksen baslangic noktasi [x, y, z] (mm).") },
+                    { "centerline_end_mm", PropNumVec3("Yardimci eksen bitis noktasi [x, y, z] (mm).") },
+                    { "ellipse_center_mm", PropNumVec3("Elips merkezi [x, y, z] (mm).") },
+                    { "ellipse_major_point_mm", PropNumVec3("Elips ana eksen ucu [x, y, z] (mm).") },
+                    { "ellipse_minor_point_mm", PropNumVec3("Elips ikincil eksen ucu [x, y, z] (mm).") },
+                    { "lines", new Dictionary<string, object> { { "type", "array" }, { "description", "3B dogru listesi: {start_mm, end_mm} veya [x1,y1,z1,x2,y2,z2]." }, { "items", new Dictionary<string, object> { { "type", "object" } } } } },
+                    { "arcs", new Dictionary<string, object> { { "type", "array" }, { "description", "3 nokta yay listesi: {start_mm, mid_mm, end_mm} veya 9 sayili dizi." }, { "items", new Dictionary<string, object> { { "type", "object" } } } } }
+                },
+                null));
+
+            tools.Add(MakeToolDef("create_3d_line_sketch",
+                "Iki 3D nokta arasinda 3B cizim dogrusu (sweep yolu veya eksen) olusturur.",
+                new Dictionary<string, object>
+                {
+                    { "start_mm", PropNumVec3("Baslangic noktasi [x, y, z] (mm).") },
+                    { "end_mm", PropNumVec3("Bitis noktasi [x, y, z] (mm).") },
+                    { "construction", Prop("boolean", "Yardimci/eksen cizgisi olarak olustur (varsayilan: false).") },
+                    { "sketch_name", Prop("string", "Olusturulacak 3B eskize atanacak ad (opsiyonel).") }
+                },
+                new string[] { "start_mm", "end_mm" }));
+
+            tools.Add(MakeToolDef("create_plane_from_points",
+                "Bir baslangic noktasi ve normal dogrultusu/hedef noktasi ile dik referans duzlemi olusturur.",
+                new Dictionary<string, object>
+                {
+                    { "origin_mm", PropNumVec3("Duzlem merkez/orijin noktasi [x, y, z] (mm).") },
+                    { "normal_target_mm", PropNumVec3("Orijinden hedefe dogru normal vektor verecek 3B nokta [x, y, z] (mm).") },
+                    { "normal_dir", PropNumVec3("Dogrudan normal dogrultu vektoru [nx, ny, nz] (normal_target_mm yerine).") },
+                    { "plane_name", Prop("string", "Yeni referans duzleme atanacak ad (opsiyonel).") }
+                },
+                new string[] { "origin_mm" }));
+
+            tools.Add(MakeToolDef("mirror_features",
+                "Secili unsurlari veya kati govdeleri referans duzlemine gore aynalar (InsertMirrorFeature2).",
+                new Dictionary<string, object>
+                {
+                    { "mirror_plane", Prop("string", "Aynalama duzlemi adi (orn: 'Right', varsayilan: 'Right').") },
+                    { "feature_names", PropArray("Aynalanacak unsur adlari listesi.", "string") },
+                    { "body_names", PropArray("Aynalanacak kati govde adlari listesi (feature_names yerine).", "string") },
+                    { "geometry_pattern", Prop("boolean", "Geometri cogaltma modu (varsayilan: false).") },
+                    { "merge", Prop("boolean", "Aynalanan govdeyi mevcut katiyla birlestir (varsayilan: true).") },
+                    { "feature_name", Prop("string", "Olusacak ayna unsuruna atanacak ad (opsiyonel).") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("rename_feature",
+                "Unsur agacindaki bir unsurun adini degistirir.",
+                new Dictionary<string, object>
+                {
+                    { "current_name", Prop("string", "Mevcut unsur adi.") },
+                    { "new_name", Prop("string", "Yeni unsur adi.") }
+                },
+                new string[] { "current_name", "new_name" }));
+
+            tools.Add(MakeToolDef("delete_feature",
+                "Unsur agacindan adlandirilmis unsurlari siler.",
+                new Dictionary<string, object>
+                {
+                    { "feature_name", Prop("string", "Silinecek tekil unsur adi.") },
+                    { "feature_names", PropArray("Toplu silinecek unsur adlari listesi.", "string") },
+                    { "delete_absorbed", Prop("boolean", "Unsura bagli alt cizimleri de sil (varsayilan: true).") },
+                    { "delete_children", Prop("boolean", "Bagimli cocuk unsurlari da sil (varsayilan: false).") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("list_bodies",
+                "Aktif parcadaki katı (Solid) ve yuzey (Surface) govdelerini ad, hacim, alan ve yuzey/kenar sayisiyla listeler.",
+                new Dictionary<string, object>(),
+                null));
+
+            tools.Add(MakeToolDef("combine_bodies",
+                "Kati govdeleri boolean birlestirir, cikarir veya kesisimini alir (subtract/add/intersect).",
+                new Dictionary<string, object>
+                {
+                    { "operation", Prop("string", "Islem turu: 'subtract' (varsayilan), 'add' veya 'intersect'.") },
+                    { "main_body", Prop("string", "Ana (hedef) kati govde adi.") },
+                    { "tool_bodies", PropArray("Isleme girecek arac (tool) govde adlari listesi.", "string") },
+                    { "feature_name", Prop("string", "Olusan Combine unsuruna atanacak ad (opsiyonel).") }
+                },
+                new string[] { "main_body", "tool_bodies" }));
+
+            tools.Add(MakeToolDef("fillet_edges_safe",
+                "Aralik/aci filtreli, geri donus yaricapli ve zaman butceli guvenli kenar radyusu uygular.",
+                new Dictionary<string, object>
+                {
+                    { "radius_mm", Prop("number", "Hedef radyus yaricapi (mm, > 0).") },
+                    { "edge_coordinates", PropPointList("Secilecek B-Rep kenar orta noktalari [[x, y, z], ...] (mm).", 3, 3) },
+                    { "select_all_sharp_edges", Prop("boolean", "Filtre kapsamindaki tum keskin kenarlari sec (varsayilan: false).") },
+                    { "min_xyz_mm", PropNumVec3("Min koordinat siniri [x_min, y_min, z_min] (mm).") },
+                    { "max_xyz_mm", PropNumVec3("Max koordinat siniri [x_max, y_max, z_max] (mm).") },
+                    { "min_angle_deg", Prop("number", "Minimum kenar ic acisi filtresi (derece, varsayilan: 0.0).") },
+                    { "max_angle_deg", Prop("number", "Maksimum kenar ic acisi filtresi (derece, varsayilan: 180.0).") },
+                    { "min_edge_length_mm", Prop("number", "Minimum kenar uzunlugu filtresi (mm, varsayilan: 0.0).") },
+                    { "fallback_radii_mm", PropArray("Ana yaricap basarisiz olursa tekil kenarlarda sirayla denenecek daha kucuk yaricaplar (mm).", "number") },
+                    { "per_edge_fallback", Prop("boolean", "Toplu fillet basarisiz olursa tek tek kenar fallback uygula (varsayilan: true).") },
+                    { "max_seconds", Prop("number", "Tekil fallback dongusu icin azami zaman butcesi (saniye, varsayilan: 45, tavan: 120).") }
+                },
+                new string[] { "radius_mm" }));
+
+            tools.Add(MakeToolDef("inspect_cfd_geometry",
+                "B-Rep govdeyi CFD ag kalitesi acisindan denetler (min kenar, kucuk yuzey, dar aci, Check3, acik yuzey ve opsiyonel planar/split yuz listesi).",
+                new Dictionary<string, object>
+                {
+                    { "min_edge_threshold_mm", Prop("number", "Kisa kenar esigi (mm, varsayilan 5.0)") },
+                    { "min_face_area_threshold_mm2", Prop("number", "Dar yuzey alan esigi (mm^2, varsayilan 25.0)") },
+                    { "acute_angle_threshold_deg", Prop("number", "Dar dihedral aci esigi (derece, varsayilan 45.0)") },
+                    { "force_rebuild", Prop("boolean", "Denetim oncesi ForceRebuild3 calistir (varsayilan false)") },
+                    { "include_check3", Prop("boolean", "SolidWorks B-Rep Check3 kontrolunu calistir (varsayilan true)") },
+                    { "include_dihedral_angles", Prop("boolean", "Kenar dihedral acilarini hesapla (varsayilan true)") },
+                    { "max_items", Prop("integer", "Dondurulecek azami liste ogesi (0 = sinirsiz, varsayilan 200)") },
+                    { "include_planar_and_split_faces", Prop("boolean", "Tum Plane ve SplitLine yuzeylerini en kisa kenar bilgisiyle dondur (varsayilan false)") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("capture_views",
+                "Aktif belgeden coklu acili PNG goruntu yakalar.",
+                new Dictionary<string, object>
+                {
+                    { "output_dir", Prop("string", "Cikti klasor yolu (bos birakilirsa workspace output/ kullanilir).") },
+                    { "prefix", Prop("string", "PNG dosya adi oneki (varsayilan: 'view').") },
+                    { "views", PropArray("Kamera acilari listesi: ['iso', 'front', 'top', 'right', 'left', 'back', 'bottom'].", "string") },
+                    { "width", Prop("integer", "Goruntu genisligi piksel (varsayilan: 1400).") },
+                    { "height", Prop("integer", "Goruntu yuksekligi piksel (varsayilan: 950).") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("hide_ref_geometry",
+                "Aktif belgedeki tum referans duzlemlerini ve eskizleri gizleyerek temiz 3B gorunum saglar.",
+                new Dictionary<string, object>(),
+                null));
+
+            tools.Add(MakeToolDef("inspect_faces",
+                "Aktif katidaki B-Rep yuzeylerini (alan, tip, normal, sinir kutusu, opsiyonel ornek noktalar) filtreleyip listeler.",
+                new Dictionary<string, object>
+                {
+                    { "min_area_mm2", Prop("number", "Minimum yuzey alani filtresi (mm^2).") },
+                    { "surface_type", Prop("string", "Yuzey tipi filtresi (Plane, BSplineSurface, Cylinder, Cone, Sphere, Torus).") },
+                    { "feature_name_contains", Prop("string", "Unsur adi alt dize filtresi.") },
+                    { "normal_filter", PropNumVec3("Hedef normal dogrultu vektoru [nx, ny, nz].") },
+                    { "min_normal_dot", Prop("number", "normal_filter ile minimum nokta carpimi esigi (-1..1, varsayilan: 0.5).") },
+                    { "bbox_min_mm", PropNumVec3("Sinir kutusu alt kose filtresi [x_min, y_min, z_min] (mm).") },
+                    { "bbox_max_mm", PropNumVec3("Sinir kutusu ust kose filtresi [x_max, y_max, z_max] (mm).") },
+                    { "include_samples", Prop("boolean", "Yuzey uzerinde ornek nokta dizisi uret (varsayilan false).") },
+                    { "include_tess", Prop("boolean", "Tessellation sinir kutusu hesapla (varsayilan false).") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("split_line_project",
+                "2B eskizi secili hedef yuzeylere yansitarak Ayrilma Cizgisi (Split Line Projection) olusturur; flip_direction verilmezse hedefe isabet eden yonu otomatik dogrular.",
+                new Dictionary<string, object>
+                {
+                    { "sketch_name", Prop("string", "Yansitilacak 2B eskiz adi.") },
+                    { "face_points_mm", PropPointList("Hedef yuzey uzerindeki yakin noktalar [[x, y, z], ...] (mm).", 3, 3) },
+                    { "face_indices", PropArray("Hedef yuzey indeksleri (face_points_mm yerine veya birlikte).", "integer") },
+                    { "single_direction", Prop("boolean", "Tek yone yansit (varsayilan: true).") },
+                    { "flip_direction", Prop("boolean", "Yansitma yonunu elle cevir (bos birakilirsa otomatik dogrular).") },
+                    { "feature_name", Prop("string", "Olusturulacak SplitLine unsuruna atanacak ad (opsiyonel).") },
+                    { "max_face_dist_mm", Prop("number", "Nokta-yuzey eslestirme azami mesafesi (mm, varsayilan: 15.0).") }
+                },
+                new string[] { "sketch_name" }));
+
+            tools.Add(MakeToolDef("inspect_shell_profile",
+                "Secilen katı govde yuzeyinin belirtilen eksen boyunca kesit aralik profilini ve opsiyonel Loft kesit noktalarini dondurur.",
+                new Dictionary<string, object>
+                {
+                    { "face_index", Prop("integer", "Incelenecek yuzey indeksi (varsayilan: 0).") },
+                    { "bin_size_mm", Prop("number", "Eksen boyunca dilim kalinligi (mm, varsayilan: 100.0).") },
+                    { "body_name", Prop("string", "Hedef kati govde adi (bos birakilirsa en buyuk govde secilir).") },
+                    { "axis", Prop("string", "Kesit alinacagi ana eksen: 'x', 'y' veya 'z' (varsayilan: 'x').") },
+                    { "band_min_mm", Prop("number", "Istege bagli ikincil eksen alt siniri filtresi (mm).") },
+                    { "band_max_mm", Prop("number", "Istege bagli ikincil eksen ust siniri filtresi (mm).") },
+                    { "crest_offset_mm", Prop("number", "Tepe kotu altindaki ust kenar olcum payi (mm, varsayilan: 25.0).") },
+                    { "loft_feature_name", Prop("string", "3B dunya noktalarini okuyacak istege bagli Loft unsur adi.") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("inspect_sketch",
+                "Mevcut bir eskizin tum dogru/yay segmentlerini 3B dunya koordinatlarinda (mm) dondurur.",
+                new Dictionary<string, object>
+                {
+                    { "sketch_name", Prop("string", "Incelenecek 2B/3B eskizin adi.") }
+                },
+                new string[] { "sketch_name" }));
+
+            tools.Add(MakeToolDef("replace_sketch_polygon",
+                "Mevcut bir eskizin geometrisini 3B dunya koordinatli ([x,y,z] veya [x,y,z,r]) analitik poligonla gunceller.",
+                new Dictionary<string, object>
+                {
+                    { "sketch_name", Prop("string", "Guncellenecek mevcut eskiz adi.") },
+                    { "points", PropPointList("Yeni 3B dunya poligon noktalari: [[x, y, z], ...] veya [[x, y, z, r_mm], ...].", 3, 4) },
+                    { "closed", Prop("boolean", "Poligon konturunu kapat (varsayilan: true).") }
+                },
+                new string[] { "sketch_name", "points" }));
+
+            tools.Add(MakeToolDef("thicken_face_to_solid_body",
+                "Secili yuzeyden 0 mm Offset Surface alip disa dogru Merge=OFF kalinlastirma (Thicken) ile ayri 3B kati govde olusturur.",
+                new Dictionary<string, object>
+                {
+                    { "face_index", Prop("integer", "Hedef yuzey indeksi (opsiyonel).") },
+                    { "face_point_mm", PropNumVec3("Hedef yuzeyi secmek icin 3B nokta [x, y, z] (mm).") },
+                    { "feature_name_filter", Prop("string", "Hedef yuzeyin ait oldugu unsur adi filtresi (orn: 'SplitLine_...').") },
+                    { "thickness_mm", Prop("number", "Kalinlastirma miktari (mm, > 0, varsayilan: 5.0).") },
+                    { "body_name", Prop("string", "Olusan ayri katı govde ve Thicken unsuruna atanacak ad.") },
+                    { "offset_feature_name", Prop("string", "Olusan 0 mm Offset Surface unsuruna atanacak ad (opsiyonel).") },
+                    { "source_body_index", Prop("integer", "Kaynak kati govde indeksi (varsayilan: 0).") },
+                    { "max_face_dist_mm", Prop("number", "face_point_mm eslesme toleransi (mm, varsayilan: 20.0).") }
+                },
+                new string[] { "thickness_mm" }));
+
+            tools.Add(MakeToolDef("check_part_body_interference",
+                "Cok govdeli Parca belgesinde tum kati govdeler icin Check3, Parasolid cakisma hacmi ve ClosestDistance temas kontrolu yapar.",
+                new Dictionary<string, object>
+                {
+                    { "main_body_name", Prop("string", "Ana (ilk) govdeye atanacak istege bagli ad.") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("audit_cad_model",
+                "Aktif Parca belgesinde genel B-Rep Check3, unsur agaci hata taramasi, govdeler arasi temas/cakisma testi, opsiyonel SplitLine duzlemsellik kontrolu ve istege bagli STEP AP214 geri-acma (round-trip) dogrulamasi yapar.",
+                new Dictionary<string, object>
+                {
+                    { "step_file_path", Prop("string", "Istege bagli round-trip dogrulanacak STEP dosyasi yolu (tam yol veya output/ goreli adi).") },
+                    { "include_check3", Prop("boolean", "SolidWorks Check3 topoloji hata kontrolunu calistir (varsayilan: true).") },
+                    { "include_mesh_enemies", Prop("boolean", "Kisa kenar, dar yuzey ve dar dihedral aci taramasini calistir (varsayilan: true).") },
+                    { "split_feature_names", PropArray("Duzlemselligi (flushness) dogrulanacak SplitLine unsur adlari listesi (opsiyonel).", "string") },
+                    { "primary_body_name", Prop("string", "Temas ve SplitLine kontrolleri icin ana govde adi (bos birakilirsa en fazla yuzeyli govde secilir).") },
+                    { "contact_body_names", PropArray("Ana govde ile temas/cakisma kontrolu yapilacak ikincil govde adlari (bos birakilirsa tum ikincil govdeler test edilir).", "string") },
+                    { "bbox_tolerance_mm", Prop("number", "STEP round-trip sinir kutusu fark toleransi (mm, varsayilan: 0.05).") }
+                },
+                null));
+
+            tools.Add(MakeToolDef("extrude_face_convert_entities",
+                "Duzlemsel SplitLine yuzeyi uzerinde Convert Entities cizimi acip yalnizca secili kati govde kapsamiyla Boss-Extrude olusturur ve Delta V > 0 yon dogrulamasi yapar.",
+                new Dictionary<string, object>
+                {
+                    { "feature_name_filter", Prop("string", "Hedef duzlemsel yuzeyin ait oldugu unsur adi filtresi.") },
+                    { "face_point_mm", PropNumVec3("Hedef yuzeyin uzerindeki veya en yakin 3B nokta [x, y, z] (mm).") },
+                    { "max_face_area_mm2", Prop("number", "Yuzey secimi ust alan siniri (mm^2, varsayilan: 15000.0).") },
+                    { "depth_mm", Prop("number", "Ekstruzyon derinligi (mm, > 0, varsayilan: 10.0).") },
+                    { "target_body_scope", Prop("string", "Ekstruzyonun birlesecegi hedef govde adi veya 'largest' (varsayilan: 'largest').") },
+                    { "sketch_name", Prop("string", "Convert Entities ile olusacak eskize atanacak ad (opsiyonel).") },
+                    { "feature_name", Prop("string", "Olusacak Boss-Extrude unsuruna atanacak ad (opsiyonel).") },
+                    { "ensure_positive_volume_delta", Prop("boolean", "Hacim artisi <= 0 ise ekstruzyon yonunu otomatik cevirip dogrula (varsayilan: true).") }
+                },
+                new string[] { "depth_mm" }));
+
+            tools.Add(MakeToolDef("delete_face_patch",
+                "Secili yuzeyleri Delete Face -> Delete and Patch ile silip komsu yuzeylerle hemzemin bicimde yamalar.",
+                new Dictionary<string, object>
+                {
+                    { "face_indices", PropArray("Silinecek/yamalanacak yuzey indeksleri.", "integer") },
+                    { "feature_name_filter", Prop("string", "Yuzeyleri secilecek unsur adi filtresi (face_indices verilmezse).") },
+                    { "target_body_scope", Prop("string", "Hedef kati govde adi veya 'largest' (varsayilan: 'largest').") },
+                    { "option", Prop("integer", "InsertDeleteFace secenegi (0=Delete, 1=Delete and Patch, 2=Delete and Fill; varsayilan: 1).") },
+                    { "feature_name", Prop("string", "Olusturulan DeleteFace unsuruna atanacak ad (opsiyonel).") }
+                },
+                null));
+
             return tools;
+        }
+
+        private static Dictionary<string, object> MakeToolDef(
+            string name,
+            string description,
+            Dictionary<string, object> properties,
+            string[] required)
+        {
+            var schema = new Dictionary<string, object>
+            {
+                { "type", "object" },
+                { "properties", properties ?? new Dictionary<string, object>() }
+            };
+            if (required != null && required.Length > 0)
+            {
+                schema["required"] = required;
+            }
+            return new Dictionary<string, object>
+            {
+                { "name", name },
+                { "description", description },
+                { "inputSchema", schema }
+            };
+        }
+
+        private static Dictionary<string, object> PropArray(string description, string itemType)
+        {
+            return new Dictionary<string, object>
+            {
+                { "type", "array" },
+                { "description", description },
+                { "items", new Dictionary<string, object> { { "type", itemType } } }
+            };
+        }
+
+        private static Dictionary<string, object> PropNumVec3(string description)
+        {
+            return new Dictionary<string, object>
+            {
+                { "type", "array" },
+                { "description", description },
+                { "items", new Dictionary<string, object> { { "type", "number" } } },
+                { "minItems", 3 },
+                { "maxItems", 3 }
+            };
+        }
+
+        private static Dictionary<string, object> PropPointList(string description, int minItems, int maxItems)
+        {
+            return new Dictionary<string, object>
+            {
+                { "type", "array" },
+                { "description", description },
+                {
+                    "items", new Dictionary<string, object>
+                    {
+                        { "type", "array" },
+                        { "items", new Dictionary<string, object> { { "type", "number" } } },
+                        { "minItems", minItems },
+                        { "maxItems", maxItems }
+                    }
+                }
+            };
         }
 
         private static Dictionary<string, object> Prop(string type, string description)
@@ -1328,6 +2110,58 @@ namespace SolidWorksMcp
                 if (bool.TryParse(Convert.ToString(args[key]), out parsed)) return parsed;
             }
             return defaultVal;
+        }
+
+        private static bool? GetNullableBool(Dictionary<string, object> args, string key)
+        {
+            if (args != null && args.ContainsKey(key) && args[key] != null)
+            {
+                if (args[key] is bool) return (bool)args[key];
+                bool parsed;
+                if (bool.TryParse(Convert.ToString(args[key]), out parsed)) return parsed;
+            }
+            return null;
+        }
+
+        private static List<int> GetIntList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<int>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object item in outer)
+            {
+                if (item != null) result.Add(Convert.ToInt32(Math.Round(Convert.ToDouble(item, CultureInfo.InvariantCulture))));
+            }
+            return result;
+        }
+
+        private static List<List<double[]>> GetPolygons4DList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<List<double[]>>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object polyObj in outer)
+            {
+                IEnumerable ptsEnum = polyObj as IEnumerable;
+                if (ptsEnum == null || polyObj is string) continue;
+                var poly = new List<double[]>();
+                foreach (object ptObj in ptsEnum)
+                {
+                    IEnumerable coords = ptObj as IEnumerable;
+                    if (coords == null || ptObj is string) continue;
+                    var vals = new List<double>();
+                    foreach (object c in coords) vals.Add(Convert.ToDouble(c, CultureInfo.InvariantCulture));
+                    if (vals.Count >= 3)
+                    {
+                        double r = vals.Count >= 4 ? vals[3] : 0.0;
+                        poly.Add(new double[] { vals[0], vals[1], vals[2], r });
+                    }
+                }
+                if (poly.Count > 0) result.Add(poly);
+            }
+            return result;
         }
 
         private static double GetDouble(Dictionary<string, object> args, string key, double defaultVal)
@@ -1392,6 +2226,43 @@ namespace SolidWorksMcp
                         result.Add(new double[] { vals[0], vals[1], r });
                     }
                 }
+            }
+            return result;
+        }
+
+        private static List<double[]> GetPoints4DList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<double[]>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object item in outer)
+            {
+                if (item == null) continue;
+                IEnumerable coords = item as IEnumerable;
+                if (coords != null && !(item is string))
+                {
+                    var vals = new List<double>();
+                    foreach (object c in coords) vals.Add(Convert.ToDouble(c, CultureInfo.InvariantCulture));
+                    if (vals.Count >= 3)
+                    {
+                        double r = vals.Count >= 4 ? vals[3] : 0.0;
+                        result.Add(new double[] { vals[0], vals[1], vals[2], r });
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static List<double> GetDoubleList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<double>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object item in outer)
+            {
+                if (item != null) result.Add(Convert.ToDouble(item, CultureInfo.InvariantCulture));
             }
             return result;
         }
@@ -1492,6 +2363,75 @@ namespace SolidWorksMcp
                         throw new ArgumentException("edge_coordinates icindeki her nokta [x, y, z] olarak 3 deger icermelidir.");
                     }
                     result.Add(new double[] { vals[0], vals[1], vals[2] });
+                }
+            }
+            return result;
+        }
+
+        private static List<double[]> GetLines3DList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<double[]>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object item in outer)
+            {
+                if (item == null) continue;
+                var dict = item as Dictionary<string, object>;
+                if (dict != null)
+                {
+                    double[] s = GetDoubleArray(dict, "start_mm");
+                    double[] e = GetDoubleArray(dict, "end_mm");
+                    if (s != null && s.Length >= 3 && e != null && e.Length >= 3)
+                    {
+                        result.Add(new double[] { s[0], s[1], s[2], e[0], e[1], e[2] });
+                    }
+                    continue;
+                }
+                IEnumerable coords = item as IEnumerable;
+                if (coords != null && !(item is string))
+                {
+                    var vals = new List<double>();
+                    foreach (object c in coords) vals.Add(Convert.ToDouble(c, CultureInfo.InvariantCulture));
+                    if (vals.Count >= 6)
+                    {
+                        result.Add(new double[] { vals[0], vals[1], vals[2], vals[3], vals[4], vals[5] });
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static List<double[]> GetArcs3DList(Dictionary<string, object> args, string key)
+        {
+            var result = new List<double[]>();
+            if (args == null || !args.ContainsKey(key) || args[key] == null) return result;
+            IEnumerable outer = args[key] as IEnumerable;
+            if (outer == null || args[key] is string) return result;
+            foreach (object item in outer)
+            {
+                if (item == null) continue;
+                var dict = item as Dictionary<string, object>;
+                if (dict != null)
+                {
+                    double[] s = GetDoubleArray(dict, "start_mm");
+                    double[] m = GetDoubleArray(dict, "mid_mm");
+                    double[] e = GetDoubleArray(dict, "end_mm");
+                    if (s != null && s.Length >= 3 && m != null && m.Length >= 3 && e != null && e.Length >= 3)
+                    {
+                        result.Add(new double[] { s[0], s[1], s[2], m[0], m[1], m[2], e[0], e[1], e[2] });
+                    }
+                    continue;
+                }
+                IEnumerable coords = item as IEnumerable;
+                if (coords != null && !(item is string))
+                {
+                    var vals = new List<double>();
+                    foreach (object c in coords) vals.Add(Convert.ToDouble(c, CultureInfo.InvariantCulture));
+                    if (vals.Count >= 9)
+                    {
+                        result.Add(new double[] { vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8] });
+                    }
                 }
             }
             return result;

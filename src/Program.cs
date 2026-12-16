@@ -35,19 +35,63 @@ namespace SolidWorksMcp
                 {
                     string mode = args[0].Trim().ToLowerInvariant();
 
-                    if (mode == "--cli" || mode == "cli")
+                    if (mode == "--cli" || mode == "cli" || mode == "--cli-file" || mode == "--cli-b64")
                     {
                         if (args.Length < 2)
                         {
-                            Console.Error.WriteLine("Usage: SolidWorksMcpServer.exe --cli <tool_name> [json_args]");
+                            Console.Error.WriteLine("Usage: SolidWorksMcpServer.exe --cli <tool_name> [json_args] | --cli-file <tool_name> <json_path> | --cli-b64 <tool_name> <base64_json>");
                             return 1;
                         }
 
                         string toolName = args[1];
                         var toolArgs = new Dictionary<string, object>();
-                        if (args.Length >= 3 && !string.IsNullOrWhiteSpace(args[2]))
+
+                        if (mode == "--cli-file")
                         {
-                            toolArgs = serializer.Deserialize<Dictionary<string, object>>(args[2]);
+                            if (args.Length < 3 || string.IsNullOrWhiteSpace(args[2]))
+                            {
+                                Console.Error.WriteLine("Usage: SolidWorksMcpServer.exe --cli-file <tool_name> <json_file_path>");
+                                return 1;
+                            }
+                            string jsonFile = args[2].Trim();
+                            if (!File.Exists(jsonFile))
+                            {
+                                throw new FileNotFoundException("CLI JSON dosyasi bulunamadi: " + jsonFile);
+                            }
+                            string rawJson = File.ReadAllText(jsonFile, new UTF8Encoding(false));
+                            if (!string.IsNullOrWhiteSpace(rawJson))
+                            {
+                                toolArgs = serializer.Deserialize<Dictionary<string, object>>(rawJson);
+                            }
+                        }
+                        else if (mode == "--cli-b64")
+                        {
+                            if (args.Length >= 3 && !string.IsNullOrWhiteSpace(args[2]))
+                            {
+                                byte[] bytes = Convert.FromBase64String(args[2].Trim());
+                                string rawJson = Encoding.UTF8.GetString(bytes);
+                                if (!string.IsNullOrWhiteSpace(rawJson))
+                                {
+                                    toolArgs = serializer.Deserialize<Dictionary<string, object>>(rawJson);
+                                }
+                            }
+                        }
+                        else if (args.Length >= 3 && !string.IsNullOrWhiteSpace(args[2]))
+                        {
+                            if (args.Length > 3)
+                            {
+                                throw new ArgumentException("PowerShell tirnak ayristirma hatasi: JSON birden fazla argumana bolundu. '--cli-file <tool> <path.json>' veya '--cli-b64 <tool> <b64>' kullanin.");
+                            }
+                            try
+                            {
+                                toolArgs = serializer.Deserialize<Dictionary<string, object>>(args[2]);
+                            }
+                            catch (ArgumentException ex)
+                            {
+                                throw new ArgumentException(
+                                    "Gecersiz JSON argumani (" + ex.Message + "). Windows PowerShell tirnak sıyirmasini onlemek icin '--cli-file' veya '--cli-b64' kullanin.",
+                                    ex);
+                            }
                         }
 
                         Dictionary<string, object> res = server.ExecuteToolDirect(toolName, toolArgs);

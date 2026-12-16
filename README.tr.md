@@ -1,11 +1,11 @@
 🇬🇧 [English](README.md) | 🇹🇷 **Türkçe**
 
-# SolidWorks Autonomous CAD Agent (`solidworks-mcp`)
+# SolidWorks Autonomous CAD Agent (`solidworks-mcp` — `V1.0001`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](https://github.com/HoraciaHidir/SolidWorks-Agent)
 [![Runtime](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?logo=dotnet&logoColor=white)](SolidWorksMcpServer.csproj)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-23-success)](#4-desteklenen-23-mcp-aracı)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-45-success)](#4-desteklenen-45-mcp-aracı-v10001)
 
 Doğal dil komutlarıyla gerçek bir yerel **SOLIDWORKS** oturumunu resmi SolidWorks COM/API (`SolidWorks.Interop.sldworks`) üzerinden kontrol eden, sıfır harici bağımlılıklı C# tabanlı **Model Context Protocol (MCP) Sunucusu, CLI ve Antigravity CAD Skill Paketi**.
 
@@ -23,8 +23,8 @@ flowchart LR
 - **Dil ve Çalışma Zamanı:** 64-bit C# (`.NET Framework 4.8`, `csc.exe`) — harici ücretli API veya Python `win32com` bağımlılığı yoktur.
 - **CAD Entegrasyonu:** Resmi SolidWorks .NET Interop üzerinden doğrudan yerel `SLDWORKS.exe` COM sunucusuna (`SldWorks.Application`) bağlanır.
 - **Çift Çalışma Modu:**
-  1. **MCP Stdio Sunucu Modu (`--mcp --v4`):** Claude Desktop, Claude Code, Cursor veya Antigravity tarafından stdio üzerinden başlatılır; JSON-RPC 2.0 protokolüyle çalışır ve canlı CAD HUD arayüzünü açar.
-  2. **CLI Modu (`--cli`):** Terminalden tekil araç çağrısı yapmak veya test çalıştırmak için kullanılır.
+  1. **MCP Stdio Sunucu Modu (`--mcp --v4`):** Claude Desktop, Claude Code, Cursor veya Antigravity tarafından stdio üzerinden başlatılır; asenkron `notifications/cancelled` iptal destekli JSON-RPC 2.0 protokolüyle çalışır ve canlı CAD HUD arayüzünü açar.
+  2. **CLI Modu (`--cli`, `--cli-file`, `--cli-b64`):** Terminalden tekil araç çağrısı yapmak veya test çalıştırmak için kullanılır (`--cli-file` ve `--cli-b64` Windows PowerShell JSON tırnak sorunlarını önler).
 - **Birim Sistemi:** Kullanıcıya açık tüm uzunluk parametreleri **milimetre (`mm`)**, açı parametreleri **derece (`deg`)** cinsindendir. Sunucu uzunlukları SolidWorks API'nin beklediği **metre (`m`)** birimine (`mm / 1000.0`) otomatik dönüştürür.
 - **Dilden Bağımsız Seçim:** Türkçe (`Ön Düzlem`, `Üst Düzlem`, `Sağ Düzlem`) ve İngilizce (`Front`, `Top`, `Right`) SolidWorks kurulumlarıyla uyumludur.
 
@@ -116,9 +116,9 @@ claude mcp add solidworks-mcp -- "$env:LOCALAPPDATA\SolidWorks-Agent\bin\SolidWo
 
 ---
 
-## 4. Desteklenen 23 MCP Aracı
+## 4. Desteklenen 45 MCP Aracı (`V1.0001`)
 
-### Oturum & Parça Modelleme (1–15)
+### Oturum & Temel Parça Modelleme (1–15)
 | Araç Adı | Açıklama |
 | :--- | :--- |
 | `detect_solidworks` | Çalışan SolidWorks oturumunu tespit eder, COM ile bağlanır veya isteğe bağlı başlatır. |
@@ -127,7 +127,7 @@ claude mcp add solidworks-mcp -- "$env:LOCALAPPDATA\SolidWorks-Agent\bin\SolidWo
 | `create_reference_plane` | Ofsetli veya açılı referans düzlemi (`RefPlane`) oluşturur. |
 | `create_sketch` | Belirtilen düzlemde ölçülendirilmiş ve kısıtlanmış 2B temel eskiz (`rectangle`, `center_rectangle`, `circle`) oluşturur. |
 | `create_polygon_sketch` | Çokgen veya teğet yay geçişli karmaşık profilleri (kam, rotor, epitrokoid vb.) analitik çizgi/yay olarak çizer. |
-| `extrude_sketch` | 2B çizimi katı gövdeye (`Boss-Extrude`) dönüştürür. |
+| `extrude_sketch` | 2B çizimi katı gövdeye (`Boss-Extrude`, opsiyonel `feature_name` ve `target_body_scope`) dönüştürür. |
 | `cut_extrude_sketch` | 2B çizimi kullanarak katı gövdeden kesme (`Cut-Extrude`) yapar. |
 | `revolve_sketch` | 2B profili eksen etrafında döndürerek (`Revolve`) katı oluşturur. |
 | `loft_sections` | İki veya daha fazla kesit eskizi arasında `Loft` katı oluşturur. |
@@ -137,17 +137,47 @@ claude mcp add solidworks-mcp -- "$env:LOCALAPPDATA\SolidWorks-Agent\bin\SolidWo
 | `add_chamfer` | Belirtilen kenarlara pah (`Chamfer`) kırar. |
 | `create_hex_bolt` | ISO standartlarında helisel dişli altıgen başlı cıvata oluşturur. |
 
-### Montaj, Kinematik, Doğrulama, Görünüm & Dışa Aktarım (16–23)
+### 3B Eskiz, Yüzey, Çok Gövdeli Katı & Unsur İşlemleri (16–29)
+| Araç Adı | Açıklama |
+| :--- | :--- |
+| `create_world_polygon_sketch` | 3B dünya koordinatlarında (`[x,y,z,r]`, daire, elips, doğru, yay, çoklu döngü) analitik eskiz oluşturur. |
+| `create_3d_line_sketch` | İki 3B nokta arasında 3B çizim doğrusu (sweep yolu veya eksen) oluşturur. |
+| `create_plane_from_points` | Başlangıç noktası ve normal doğrultusuyla/hedef noktasıyla dik referans düzlemi oluşturur. |
+| `replace_sketch_polygon` | Mevcut eskizin geometrisini 3B dünya koordinatlı analitik poligonla günceller. |
+| `mirror_features` | Seçili unsurları veya katı gövdeleri referans düzlemine göre aynalar (`InsertMirrorFeature2`). |
+| `rename_feature` | Unsur ağacındaki unsurun adını değiştirir. |
+| `delete_feature` | Adlandırılmış unsurları unsur ağacından siler. |
+| `list_bodies` | Aktif parçadaki katı ve yüzey gövdelerini listeler. |
+| `combine_bodies` | Katı gövdeleri boolean birleştirir, çıkarır veya kesişim alır (`subtract`/`add`/`intersect`). |
+| `fillet_edges_safe` | Aralık/açı filtreli, geri dönüş yarıçaplı ve `max_seconds` zaman bütçeli güvenli kenar radyusu uygular. |
+| `split_line_project` | 2B eskizi hedef yüzeylere yansıtarak Ayrılma Çizgisi (`Split Line`) oluşturur (yön doğrulamalı). |
+| `thicken_face_to_solid_body` | Seçili yüzeyden `0 mm` Offset Surface + Merge=OFF Thicken ile ayrı katı gövde üretir. |
+| `extrude_face_convert_entities` | Düzlemsel SplitLine yüzeyinde `Convert Entities` + seçili gövde kapsamlı `Boss-Extrude` oluşturur (`ΔV > 0` kontrollü). |
+| `delete_face_patch` | Seçili yüzeyleri `Delete and Patch` ile silip komşu yüzeylerle hemzemin biçimde yamar. |
+
+### B-Rep / CFD Denetim, Görünüm & Dışa Aktarım (30–41)
+| Araç Adı | Açıklama |
+| :--- | :--- |
+| `inspect_feature_tree` | Unsur ağacını, rebuild sağlığını ve `X/Y/Z` boyut doğrulamasını raporlar (`force_rebuild: false` varsayılanlı hızlı okuma). |
+| `inspect_cfd_geometry` | Kısa kenar, dar yüzey, dar dihedral açı ve B-Rep Check3 kalitesini denetler (`FaceNormCache` destekli). |
+| `inspect_faces` | Alan, yüzey tipi, unsur adı, normal yönü ve bounding box filtresiyle B-Rep yüzeylerini listeler. |
+| `inspect_shell_profile` | Seçilen yüzeyin `X`/`Y`/`Z` ekseni boyunca kesit profilini ve opsiyonel Loft kesit noktalarını döndürür. |
+| `inspect_sketch` | Mevcut eskizin doğru ve yay segmentlerini 3B dünya koordinatlarında (`mm`) döndürür. |
+| `check_part_body_interference` | Çok gövdeli Parça belgesinde Check3, Parasolid çakışma hacmi ve `ClosestDistance` temas kontrolü yapar. |
+| `audit_cad_model` | Çok gövdeli B-Rep Check3, ağaç hata taraması, gövde teması, opsiyonel SplitLine düzlemsellik ve STEP AP214 round-trip doğrulaması yapar. |
+| `capture_views` | Aktif belgeden çoklu açılı PNG görüntü yakalar. |
+| `hide_ref_geometry` | Referans düzlemleri ve eskizleri gizleyerek temiz 3B görünüm sağlar. |
+| `save_document` | Modeli kaydeder (`overwrite: false` korumalı). |
+| `export_document` | Aktif modeli `.step` (AP214), `.stp`, `.x_t` veya `.stl` formatında dışa aktarır. |
+| `set_feature_appearance` | Seçili unsurlara, gövdelere veya parçaya renk, şeffaflık ve malzeme/cam görünümü uygular. |
+
+### Montaj, Mating & Kinematik Simülasyon (42–45)
 | Araç Adı | Açıklama |
 | :--- | :--- |
 | `create_assembly_and_add_components` | Yeni montaj (`Assembly`) açar veya aktif montaja parça bileşenleri ekler. |
 | `add_assembly_mate` | Topolojik yüz veya düzlem seçimiyle `concentric`, `coincident`, `distance`, `angle` veya `gear` ilişkisi kurar. |
 | `check_assembly_interference` | Statik veya açısal tarama (`0–360°`) ile montaj çakışma hacmini (`mm³`) doğrular. |
 | `animate_mechanism` | Belirli bir açı montaj ilişkisini sürerek mekanizmayı canlı olarak hareketlendirir ve kare dışa aktarabilir. |
-| `inspect_feature_tree` | Unsur ağacını, yeniden oluşturma (`rebuild`) sağlığını ve `X/Y/Z` boyut doğrulamasını raporlar. |
-| `save_document` | Modeli kaydeder (`overwrite: false` korumalı). |
-| `export_document` | Aktif modeli `.step`, `.stp`, `.x_t` veya `.stl` formatında dışa aktarır. |
-| `set_feature_appearance` | Seçili unsurlara, gövdelere veya parçaya renk, şeffaflık ve malzeme/cam görünümü uygular. |
 
 ---
 
@@ -156,14 +186,14 @@ claude mcp add solidworks-mcp -- "$env:LOCALAPPDATA\SolidWorks-Agent\bin\SolidWo
 ```text
 SolidWorks-Agent/
 ├── .agents/
-│   ├── skills/solidworks-autonomous-cad/  # Ana 23 araçlı CAD skill'i ve DIN/ISO standartları
+│   ├── skills/solidworks-autonomous-cad/  # Ana 45 araçlı CAD skill'i ve DIN/ISO standartları
 │   ├── plugins/solidworks-mcp/            # Çalışma alanı eklenti tanımı ve kuralları
 │   └── mcp_config.example.json            # Örnek MCP yapılandırması
 ├── .github/                               # Issue ve PR şablonları
 ├── src/
-│   ├── Program.cs                         # Giriş noktası (MCP Stdio + CLI + HUD Test)
-│   ├── McpServer.cs                       # JSON-RPC 2.0 MCP sunucusu ve 23 araç şeması
-│   ├── SolidWorksController.cs            # SolidWorks COM/API kontrolcüsü ve doğrulayıcı
+│   ├── Program.cs                         # Giriş noktası (MCP Stdio + CLI/--cli-file/--cli-b64 + HUD Test)
+│   ├── McpServer.cs                       # JSON-RPC 2.0 MCP sunucusu, iptal yönetimi ve 45 araç şeması
+│   ├── SolidWorksController.cs            # SolidWorks COM/API kontrolcüsü ve B-Rep/CFD doğrulayıcı
 │   ├── CadHudOverlay.cs                   # Canlı CAD işlem durumu arayüzü
 │   └── Logger.cs                          # Günlük kaydı (logs/solidworks-mcp.log)
 ├── AGENTS.md                              # Çalışma alanı kuralları

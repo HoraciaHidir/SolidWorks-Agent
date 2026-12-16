@@ -15,6 +15,7 @@ namespace SolidWorksMcp
         private ISldWorks _swApp;
         private readonly string _workspaceRoot;
         private readonly string _defaultOutputDir;
+        private volatile bool _cancelRequested;
 
         public SolidWorksController(string workspaceRoot)
         {
@@ -24,6 +25,94 @@ namespace SolidWorksMcp
             {
                 Directory.CreateDirectory(_defaultOutputDir);
             }
+        }
+
+        public void RequestCancel()
+        {
+            _cancelRequested = true;
+        }
+
+        public void ResetCancel()
+        {
+            _cancelRequested = false;
+        }
+
+        private void ThrowIfCancelled()
+        {
+            if (_cancelRequested)
+            {
+                throw new OperationCanceledException("Islem istemci iptali (notifications/cancelled) ile durduruldu.");
+            }
+        }
+
+        private static bool IsRpcDisconnectException(Exception ex)
+        {
+            Exception cur = ex;
+            while (cur != null)
+            {
+                var comEx = cur as COMException;
+                if (comEx != null)
+                {
+                    int hr = comEx.ErrorCode;
+                    if (hr == unchecked((int)0x800706BA) ||
+                        hr == unchecked((int)0x80010108) ||
+                        hr == unchecked((int)0x800706BE))
+                    {
+                        return true;
+                    }
+                }
+                string msg = cur.Message ?? "";
+                if (msg.IndexOf("0x800706BA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("0x80010108", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("RPC_E_DISCONNECTED", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+                cur = cur.InnerException;
+            }
+            return false;
+        }
+
+        private IModelDoc2 GetActiveDocChecked(out ISldWorks app, int requiredDocType = -1)
+        {
+            app = null;
+            IModelDoc2 doc = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    app = GetConnectedApp(false, true);
+                    doc = (IModelDoc2)app.ActiveDoc;
+                    if (doc != null)
+                    {
+                        int dtype = doc.GetType();
+                        if (requiredDocType >= 0 && dtype != requiredDocType)
+                        {
+                            string expectedName = requiredDocType == (int)swDocumentTypes_e.swDocPART ? "Parca (Part)" : "Montaj (Assembly)";
+                            throw new InvalidOperationException("Aktif belge bir " + expectedName + " belgesi degil.");
+                        }
+                    }
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (attempt == 0 && IsRpcDisconnectException(ex))
+                    {
+                        Logger.Warn("SolidWorks COM baglantisi koptu (RPC hatasi). ROT uzerinden yeniden baglanti deneniyor: " + ex.Message);
+                        _swApp = null;
+                        app = null;
+                        doc = null;
+                        continue;
+                    }
+                    throw;
+                }
+            }
+
+            if (doc == null)
+            {
+                throw new InvalidOperationException("Aktif bir SolidWorks belgesi yok.");
+            }
+            return doc;
         }
 
         public static double MmToMeters(double mm)
@@ -610,7 +699,9 @@ namespace SolidWorksMcp
             bool reverseDirection,
             bool merge,
             double draftAngleDeg,
-            bool isCut)
+            bool isCut,
+            string featureName = null,
+            string targetBodyScope = null)
         {
             Logger.Info(string.Format(
                 CultureInfo.InvariantCulture,
@@ -731,6 +822,21 @@ namespace SolidWorksMcp
                 }
                 else
                 {
+                    bool useExplicitScope = merge && !string.IsNullOrWhiteSpace(targetBodyScope);
+                    IBody2 scopeBody = null;
+                    if (useExplicitScope)
+                    {
+                        scopeBody = FindSolidBodyByScope((IPartDoc)doc, targetBodyScope);
+                        if (scopeBody == null)
+                        {
+                            throw new InvalidOperationException("Hedef birlestirme govdesi bulunamadi: " + targetBodyScope);
+                        }
+                        ISelectionMgr smScope = (ISelectionMgr)doc.SelectionManager;
+                        SelectData sd8 = (SelectData)smScope.CreateSelectData();
+                        if (sd8 != null) sd8.Mark = 8;
+                        scopeBody.Select2(true, sd8);
+                    }
+
                     createdFeat = doc.FeatureManager.FeatureExtrusion3(
                         true,               // Sd (single direction / midplane)
                         false,              // Flip
@@ -750,12 +856,17 @@ namespace SolidWorksMcp
                         false,              // TranslateSurface1
                         false,              // TranslateSurface2
                         merge,              // Merge
-                        false,              // UseFeatScope
-                        true,               // UseAutoSelect
+                        useExplicitScope,   // UseFeatScope
+                        !useExplicitScope,  // UseAutoSelect
                         (int)swStartConditions_e.swStartSketchPlane,
                         0.0,                // StartOffset
                         false               // FlipStartOffset
                     );
+
+                    if (createdFeat != null && useExplicitScope && scopeBody != null)
+                    {
+                        EnsureExtrudeBodyScope(doc, createdFeat, scopeBody);
+                    }
                 }
 
                 if (createdFeat == null)
@@ -763,6 +874,11 @@ namespace SolidWorksMcp
                     throw new InvalidOperationException(
                         string.Format("Ekstruzyon islemi basarisiz oldu (sketch='{0}', depth={1} mm). Cizimin kapali bir profil oldugundan emin olun.",
                             targetSketchName, depthMm));
+                }
+
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { createdFeat.Name = featureName.Trim(); } catch { }
                 }
 
                 doc.ClearSelection2(true);
@@ -801,7 +917,8 @@ namespace SolidWorksMcp
             string sketchName,
             string axisName,
             double angleDeg,
-            bool merge)
+            bool merge,
+            string featureName = null)
         {
             Logger.Info(string.Format(
                 CultureInfo.InvariantCulture,
@@ -919,6 +1036,11 @@ namespace SolidWorksMcp
                             targetSketchName, resolvedAxisDesc, angleDeg));
                 }
 
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { createdFeat.Name = featureName.Trim(); } catch { }
+                }
+
                 doc.ClearSelection2(true);
             }
             finally
@@ -955,7 +1077,8 @@ namespace SolidWorksMcp
         public Dictionary<string, object> AddFillet(
             double radiusMm,
             List<double[]> edgeCoordinatesMm,
-            bool selectAllSharpEdges)
+            bool selectAllSharpEdges,
+            string featureName = null)
         {
             Logger.Info(string.Format(
                 CultureInfo.InvariantCulture,
@@ -995,7 +1118,7 @@ namespace SolidWorksMcp
                 doc.SketchManager.InsertSketch(true);
             }
 
-            List<EdgeCandidate> candidates = CollectBodyEdgeCandidates(doc);
+            List<EdgeCandidate> candidates = CollectBodyEdgeCandidates(doc, !hasCoords || selectAllSharpEdges);
             if (candidates.Count == 0)
             {
                 throw new InvalidOperationException("Aktif parcada yuvarlatilabilecek kati govde kenari (IEdge) bulunamadi.");
@@ -1056,6 +1179,11 @@ namespace SolidWorksMcp
                         string.Format(CultureInfo.InvariantCulture,
                             "Radyus (FeatureFillet3) olusturulamadi (R={0} mm, secilen kenar={1}). Yaricap komsu yuzey/kenar geometrisi icin fazla buyuk olabilir.",
                             radiusMm, chosenEdges.Count));
+                }
+
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { filletFeat.Name = featureName.Trim(); } catch { }
                 }
 
                 doc.ClearSelection2(true);
@@ -1149,7 +1277,7 @@ namespace SolidWorksMcp
                 doc.SketchManager.InsertSketch(true);
             }
 
-            List<EdgeCandidate> candidates = CollectBodyEdgeCandidates(doc);
+            List<EdgeCandidate> candidates = CollectBodyEdgeCandidates(doc, !hasCoords || selectAllSharpEdges);
             if (candidates.Count == 0)
             {
                 throw new InvalidOperationException("Aktif parcada pah kirilabilecek kati govde kenari (IEdge) bulunamadi.");
@@ -1391,6 +1519,7 @@ namespace SolidWorksMcp
                 result["axis_used"] = resolvedAxisDesc;
             }
             result["flip"] = flip;
+            PopulatePlanePoseInfo(app, createdPlane, result);
             result["rebuild_healthy"] = errCode == 0;
             result["error_code"] = errCode;
             result["is_warning"] = isWarning;
@@ -1629,7 +1758,8 @@ namespace SolidWorksMcp
             bool merge,
             bool closed,
             bool keepTangency,
-            List<string> guideCurves)
+            List<string> guideCurves,
+            string featureName = null)
         {
             Logger.Info(string.Format(
                 CultureInfo.InvariantCulture,
@@ -1743,6 +1873,11 @@ namespace SolidWorksMcp
                         "Loft (InsertProtrusionBlend2) olusturulamadi. Kesit eskizlerinin farkli duzlemlerde ve uyumlu kapali profiller oldugundan emin olun.");
                 }
 
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { loftFeat.Name = featureName.Trim(); } catch { }
+                }
+
                 doc.ClearSelection2(true);
             }
             finally
@@ -1787,7 +1922,8 @@ namespace SolidWorksMcp
             string pathSketch,
             bool merge,
             bool keepTangency,
-            double twistAngleDeg)
+            double twistAngleDeg,
+            string featureName = null)
         {
             Logger.Info(string.Format(
                 CultureInfo.InvariantCulture,
@@ -1885,6 +2021,11 @@ namespace SolidWorksMcp
                             profFeat.Name, pathFeat.Name));
                 }
 
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { sweepFeat.Name = featureName.Trim(); } catch { }
+                }
+
                 doc.ClearSelection2(true);
             }
             finally
@@ -1924,18 +2065,19 @@ namespace SolidWorksMcp
 
         // 6. Inspect feature tree and report rebuild errors + verify dimensions
         public Dictionary<string, object> InspectFeatureTree(
-            bool forceRebuild,
-            double? expectedWidthXMm,
-            double? expectedHeightYMm,
-            double? expectedDepthZMm,
-            double toleranceMm,
+            bool forceRebuild = false,
+            double? expectedWidthXMm = null,
+            double? expectedHeightYMm = null,
+            double? expectedDepthZMm = null,
+            double toleranceMm = 0.05,
             string documentPath = null)
         {
-            Logger.Info("InspectFeatureTree called.");
+            Stopwatch sw = Stopwatch.StartNew();
+            Logger.Info("InspectFeatureTree called (forceRebuild=" + forceRebuild + ").");
             CadHudOverlay.UpdateStatus(
                 "DOĞRULANIYOR",
                 "Unsur ağacı ve kütle özellikleri denetleniyor...",
-                forceRebuild ? "Tam yeniden oluşturma + boyut kontrolü" : "Unsur ağacı okunuyor",
+                forceRebuild ? "Tam yeniden oluşturma + boyut kontrolü" : "Hızlı unsur ağacı okuma",
                 85);
             ISldWorks app = GetConnectedApp(false, true);
             IModelDoc2 doc = ActivateDocumentIfSpecified(app, documentPath, null);
@@ -2011,6 +2153,33 @@ namespace SolidWorksMcp
                         fDict["type"] = fType;
                         fDict["suppressed"] = isSuppressed;
                         fDict["status"] = errCode == 0 ? "Basarili" : "Sorunlu";
+                        if (errCode != 0)
+                        {
+                            fDict["error_code"] = errCode;
+                            fDict["is_warning"] = isWarn;
+                        }
+                        if (string.Equals(fType, "RefPlane", StringComparison.OrdinalIgnoreCase))
+                        {
+                            PopulatePlanePoseInfo(app, feat, fDict, null);
+                        }
+                        if (string.Equals(fType, "ProfileFeature", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try
+                            {
+                                ISketch skObj = feat.GetSpecificFeature2() as ISketch;
+                                if (skObj != null)
+                                {
+                                    int openCnt = 0, closedCnt = 0;
+                                    int chk = skObj.CheckFeatureUse((int)swSketchCheckFeatureProfileUsage_e.swSketchCheckFeature_BASEEXTRUDE, ref openCnt, ref closedCnt);
+                                    fDict["sketch_check"] = ((swSketchCheckFeatureStatus_e)chk).ToString();
+                                    fDict["open_contours"] = openCnt;
+                                    fDict["closed_contours"] = closedCnt;
+                                    object[] segs = skObj.GetSketchSegments() as object[];
+                                    fDict["segment_count"] = segs != null ? segs.Length : 0;
+                                }
+                            }
+                            catch { }
+                        }
                         if (dims.Count > 0)
                         {
                             fDict["dimensions"] = dims;
@@ -2224,8 +2393,37 @@ namespace SolidWorksMcp
                 doc.SketchManager.InsertSketch(true);
             }
 
-            Dictionary<string, object> res = ExecuteSaveAs3File(app, doc, resolvedPath, overwrite);
+            bool isStep = (ext == ".step" || ext == ".stp");
+            int prevStepAp = 214;
+            bool stepApChanged = false;
+            if (isStep)
+            {
+                try
+                {
+                    prevStepAp = app.GetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swStepAP);
+                    if (prevStepAp != 214)
+                    {
+                        app.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swStepAP, 214);
+                        stepApChanged = true;
+                    }
+                }
+                catch { }
+            }
+
+            Dictionary<string, object> res;
+            try
+            {
+                res = ExecuteSaveAs3File(app, doc, resolvedPath, overwrite);
+            }
+            finally
+            {
+                if (stepApChanged)
+                {
+                    try { app.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swStepAP, prevStepAp); } catch { }
+                }
+            }
             res["export_format"] = ext.TrimStart('.').ToUpperInvariant();
+            if (isStep) res["step_ap"] = 214;
             return res;
         }
 
@@ -2459,6 +2657,5486 @@ namespace SolidWorksMcp
                 string.Format(CultureInfo.InvariantCulture, "{0} düzleminde {1} segmentli profili çizildi", resolvedPlaneName, lineCount + arcCount),
                 55);
             return result;
+        }
+
+        // 7b2. Create analytical sketch on any RefPlane using 3D world model coordinates (mm)
+        public Dictionary<string, object> CreateWorldPolygonSketch(
+            string planeName,
+            List<double[]> points3DMm,
+            bool closed,
+            string sketchName,
+            double[] circleCenterMm,
+            double circleDiameterMm,
+            double[] centerlineStartMm,
+            double[] centerlineEndMm,
+            double[] ellipseCenterMm = null,
+            double[] ellipseMajorPointMm = null,
+            double[] ellipseMinorPointMm = null,
+            List<double[]> lines3DMm = null,
+            List<double[]> arcs3DMm = null,
+            List<List<double[]>> polygons3DMm = null)
+        {
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "CreateWorldPolygonSketch called: plane={0}, pts={1}, polygons={2}, closed={3}, circleD={4}",
+                planeName ?? "Front", points3DMm != null ? points3DMm.Count : 0, polygons3DMm != null ? polygons3DMm.Count : 0, closed, circleDiameterMm));
+
+            bool hasPoly = points3DMm != null && points3DMm.Count >= (closed ? 3 : 2);
+            bool hasPolygons = polygons3DMm != null && polygons3DMm.Count > 0;
+            bool hasCircle = circleCenterMm != null && circleCenterMm.Length >= 3 && circleDiameterMm > 0.0;
+            bool hasCenterline = centerlineStartMm != null && centerlineStartMm.Length >= 3 && centerlineEndMm != null && centerlineEndMm.Length >= 3;
+            bool hasEllipse = ellipseCenterMm != null && ellipseCenterMm.Length >= 3
+                && ellipseMajorPointMm != null && ellipseMajorPointMm.Length >= 3
+                && ellipseMinorPointMm != null && ellipseMinorPointMm.Length >= 3;
+            bool hasLines = lines3DMm != null && lines3DMm.Count > 0;
+            bool hasArcs = arcs3DMm != null && arcs3DMm.Count > 0;
+            if (!hasPoly && !hasPolygons && !hasCircle && !hasEllipse && !hasLines && !hasArcs)
+            {
+                throw new ArgumentException("points, polygons, circle_center_mm+circle_diameter_mm, ellipse_* veya lines/arcs parametrelerinden en az biri gereklidir.");
+            }
+
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            doc.ClearSelection2(true);
+            string reqPlane = string.IsNullOrWhiteSpace(planeName) ? "Front" : planeName.Trim();
+            string resolvedPlaneName;
+            bool allowFb = IsCanonicalPlaneAlias(reqPlane);
+            IFeature planeFeat = FindReferencePlane(doc, reqPlane, out resolvedPlaneName, allowFb);
+            if (planeFeat == null || !SelectReferencePlane(doc, planeFeat))
+            {
+                throw new InvalidOperationException("Referans duzlemi bulunamadi veya secilemedi: " + reqPlane);
+            }
+
+            bool prevInputDimVal = false;
+            try
+            {
+                prevInputDimVal = app.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate);
+                app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
+            }
+            catch { }
+
+            int lineCount = 0;
+            int arcCount = 0;
+            int circleCount = 0;
+            int ellipseCount = 0;
+            string actualSketchName = "";
+            string constraintStatusName = "Unknown";
+
+            try
+            {
+                doc.SketchManager.InsertSketch(true);
+                ISketch activeSk = doc.SketchManager.ActiveSketch as ISketch;
+                SetSketchDatabaseMode(doc, true);
+
+                if (hasPoly)
+                {
+                    var cleanPts = new List<double[]>(points3DMm);
+                    if (closed && cleanPts.Count >= 2)
+                    {
+                        double[] f = cleanPts[0];
+                        double[] l = cleanPts[cleanPts.Count - 1];
+                        double d = Math.Sqrt(Math.Pow(l[0] - f[0], 2) + Math.Pow(l[1] - f[1], 2) + Math.Pow(l[2] - f[2], 2));
+                        if (d < 1e-4) cleanPts.RemoveAt(cleanPts.Count - 1);
+                    }
+
+                    int n = cleanPts.Count;
+                    double[][] skPtsM = new double[n][];
+                    double[] radiiM = new double[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        double[] p = cleanPts[i];
+                        double[] worldM = new double[] { MmToMeters(p[0]), MmToMeters(p[1]), MmToMeters(p[2]) };
+                        skPtsM[i] = ModelToSketchPoint(app, activeSk, worldM);
+                        radiiM[i] = (p.Length >= 4 && p[3] > 0.0) ? MmToMeters(p[3]) : 0.0;
+                    }
+
+                    DrawAnalyticalSketchContour2D(doc, skPtsM, radiiM, closed, 0.00005, 0.0001, out lineCount, out arcCount);
+                }
+
+                if (hasPolygons)
+                {
+                    foreach (List<double[]> polyPts in polygons3DMm)
+                    {
+                        if (polyPts == null || polyPts.Count < (closed ? 3 : 2)) continue;
+                        var cleanPts = new List<double[]>(polyPts);
+                        if (closed && cleanPts.Count >= 2)
+                        {
+                            double[] f = cleanPts[0];
+                            double[] l = cleanPts[cleanPts.Count - 1];
+                            double d = Math.Sqrt(Math.Pow(l[0] - f[0], 2) + Math.Pow(l[1] - f[1], 2) + Math.Pow(l[2] - f[2], 2));
+                            if (d < 1e-4) cleanPts.RemoveAt(cleanPts.Count - 1);
+                        }
+                        int n = cleanPts.Count;
+                        double[][] skPtsM = new double[n][];
+                        double[] radiiM = new double[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            double[] p = cleanPts[i];
+                            double[] worldM = new double[] { MmToMeters(p[0]), MmToMeters(p[1]), MmToMeters(p[2]) };
+                            skPtsM[i] = ModelToSketchPoint(app, activeSk, worldM);
+                            radiiM[i] = (p.Length >= 4 && p[3] > 0.0) ? MmToMeters(p[3]) : 0.0;
+                        }
+                        int lc, ac;
+                        DrawAnalyticalSketchContour2D(doc, skPtsM, radiiM, closed, 0.00005, 0.0001, out lc, out ac);
+                        lineCount += lc;
+                        arcCount += ac;
+                    }
+                }
+
+                if (hasCircle)
+                {
+                    double[] cWorldM = new double[] { MmToMeters(circleCenterMm[0]), MmToMeters(circleCenterMm[1]), MmToMeters(circleCenterMm[2]) };
+                    double[] cSk = ModelToSketchPoint(app, activeSk, cWorldM);
+                    object cSeg = doc.SketchManager.CreateCircleByRadius(cSk[0], cSk[1], 0.0, MmToMeters(circleDiameterMm * 0.5));
+                    if (cSeg != null) circleCount++;
+                }
+
+                if (hasEllipse)
+                {
+                    double[] ec = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ellipseCenterMm[0]), MmToMeters(ellipseCenterMm[1]), MmToMeters(ellipseCenterMm[2]) });
+                    double[] emaj = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ellipseMajorPointMm[0]), MmToMeters(ellipseMajorPointMm[1]), MmToMeters(ellipseMajorPointMm[2]) });
+                    double[] emin = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ellipseMinorPointMm[0]), MmToMeters(ellipseMinorPointMm[1]), MmToMeters(ellipseMinorPointMm[2]) });
+                    double dxMaj = emaj[0] - ec[0], dyMaj = emaj[1] - ec[1];
+                    double dxMin = emin[0] - ec[0], dyMin = emin[1] - ec[1];
+                    double rMaj = Math.Sqrt(dxMaj * dxMaj + dyMaj * dyMaj);
+                    double rMin = Math.Sqrt(dxMin * dxMin + dyMin * dyMin);
+                    if (rMin > rMaj)
+                    {
+                        double[] tmpPt = emaj; emaj = emin; emin = tmpPt;
+                        dxMaj = emaj[0] - ec[0]; dyMaj = emaj[1] - ec[1];
+                        dxMin = emin[0] - ec[0]; dyMin = emin[1] - ec[1];
+                    }
+                    // Ensure right-handed (Major - Center) x (Minor - Center) > 0 in sketch space
+                    if ((dxMaj * dyMin - dyMaj * dxMin) < 0.0)
+                    {
+                        emin = new double[] { 2.0 * ec[0] - emin[0], 2.0 * ec[1] - emin[1], 0.0 };
+                    }
+                    object ellSeg = doc.SketchManager.CreateEllipse(ec[0], ec[1], 0.0, emaj[0], emaj[1], 0.0, emin[0], emin[1], 0.0);
+                    if (ellSeg != null) ellipseCount++;
+                }
+
+                if (hasLines)
+                {
+                    foreach (double[] ln in lines3DMm)
+                    {
+                        if (ln == null || ln.Length < 6) continue;
+                        double[] p1 = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ln[0]), MmToMeters(ln[1]), MmToMeters(ln[2]) });
+                        double[] p2 = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ln[3]), MmToMeters(ln[4]), MmToMeters(ln[5]) });
+                        object seg = doc.SketchManager.CreateLine(p1[0], p1[1], 0.0, p2[0], p2[1], 0.0);
+                        if (seg != null) lineCount++;
+                    }
+                }
+
+                if (hasArcs)
+                {
+                    foreach (double[] ar in arcs3DMm)
+                    {
+                        if (ar == null || ar.Length < 9) continue;
+                        double[] ps = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ar[0]), MmToMeters(ar[1]), MmToMeters(ar[2]) });
+                        double[] pm = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ar[3]), MmToMeters(ar[4]), MmToMeters(ar[5]) });
+                        double[] pe = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(ar[6]), MmToMeters(ar[7]), MmToMeters(ar[8]) });
+                        // SolidWorks Create3PointArc takes (Start, End, Mid)
+                        object seg = doc.SketchManager.Create3PointArc(ps[0], ps[1], 0.0, pe[0], pe[1], 0.0, pm[0], pm[1], 0.0);
+                        if (seg != null) arcCount++;
+                    }
+                }
+
+                if (hasCenterline)
+                {
+                    double[] s1 = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(centerlineStartMm[0]), MmToMeters(centerlineStartMm[1]), MmToMeters(centerlineStartMm[2]) });
+                    double[] s2 = ModelToSketchPoint(app, activeSk, new double[] { MmToMeters(centerlineEndMm[0]), MmToMeters(centerlineEndMm[1]), MmToMeters(centerlineEndMm[2]) });
+                    doc.SketchManager.CreateCenterLine(s1[0], s1[1], 0.0, s2[0], s2[1], 0.0);
+                }
+
+                SetSketchDatabaseMode(doc, false);
+
+                if (activeSk != null)
+                {
+                    constraintStatusName = GetConstrainedStatusName(activeSk.GetConstrainedStatus());
+                    IFeature skFeat = activeSk as IFeature;
+                    if (skFeat != null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(sketchName))
+                        {
+                            try { skFeat.Name = sketchName.Trim(); } catch { }
+                        }
+                        actualSketchName = skFeat.Name;
+                    }
+                }
+
+                doc.ClearSelection2(true);
+                doc.SketchManager.InsertSketch(true);
+            }
+            finally
+            {
+                SetSketchDatabaseMode(doc, false);
+                try { app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal); } catch { }
+            }
+
+            if (string.IsNullOrEmpty(actualSketchName))
+            {
+                IFeature lastSk = FindLastSketchFeature(doc, null);
+                if (lastSk != null) actualSketchName = lastSk.Name;
+            }
+
+            var result = new Dictionary<string, object>();
+            result["success"] = (lineCount + arcCount + circleCount + ellipseCount) > 0;
+            result["status"] = (lineCount + arcCount + circleCount + ellipseCount) > 0 ? "Basarili" : "Sorunlu";
+            result["sketch_name"] = actualSketchName;
+            result["plane_used"] = resolvedPlaneName;
+            result["line_segment_count"] = lineCount;
+            result["arc_segment_count"] = arcCount;
+            result["circle_count"] = circleCount;
+            result["ellipse_count"] = ellipseCount;
+            result["constraint_status"] = constraintStatusName;
+            return result;
+        }
+
+        private static void PopulatePlanePoseInfo(ISldWorks app, IFeature planeFeat, Dictionary<string, object> result, double[] expectedNormal = null)
+        {
+            if (app == null || planeFeat == null || result == null) return;
+            try
+            {
+                IRefPlane rp = planeFeat.GetSpecificFeature2() as IRefPlane;
+                IMathTransform xf = rp != null ? rp.Transform : null;
+                IMathUtility mathUtil = app.GetMathUtility() as IMathUtility;
+                if (xf != null && mathUtil != null)
+                {
+                    double[] origM = TransformPoint(mathUtil, xf, new double[] { 0.0, 0.0, 0.0 });
+                    double[] norm = TransformUnitVector(mathUtil, xf, new double[] { 0.0, 0.0, 1.0 });
+                    result["plane_origin_mm"] = new double[] { MetersToMm(origM[0]), MetersToMm(origM[1]), MetersToMm(origM[2]) };
+                    result["plane_normal"] = new double[] { Math.Round(norm[0], 6), Math.Round(norm[1], 6), Math.Round(norm[2], 6) };
+                    if (expectedNormal != null && expectedNormal.Length >= 3)
+                    {
+                        double[] reqN = new double[] { expectedNormal[0], expectedNormal[1], expectedNormal[2] };
+                        Normalize3D(reqN);
+                        double dot = norm[0] * reqN[0] + norm[1] * reqN[1] + norm[2] * reqN[2];
+                        result["normal_dot_requested"] = Math.Round(dot, 6);
+                        result["extrude_reverse_for_positive_normal"] = dot < 0.0;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // 7b2b. Create a 3D line sketch between two world points (mm)
+        public Dictionary<string, object> Create3DLineSketch(
+            double[] startMm,
+            double[] endMm,
+            bool construction,
+            string sketchName)
+        {
+            if (startMm == null || startMm.Length < 3 || endMm == null || endMm.Length < 3)
+            {
+                throw new ArgumentException("start_mm ve end_mm [x, y, z] olarak 3 deger icermelidir.");
+            }
+
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            bool prevInputDimVal = false;
+            try
+            {
+                prevInputDimVal = app.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate);
+                app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
+            }
+            catch { }
+
+            string actualName = "";
+            bool lineOk = false;
+            try
+            {
+                doc.ClearSelection2(true);
+                doc.SketchManager.Insert3DSketch(true);
+                ISketch activeSk = doc.SketchManager.ActiveSketch as ISketch;
+                SetSketchDatabaseMode(doc, true);
+
+                ISketchSegment seg = doc.SketchManager.CreateLine(
+                    MmToMeters(startMm[0]), MmToMeters(startMm[1]), MmToMeters(startMm[2]),
+                    MmToMeters(endMm[0]), MmToMeters(endMm[1]), MmToMeters(endMm[2])) as ISketchSegment;
+                if (seg != null)
+                {
+                    lineOk = true;
+                    if (construction)
+                    {
+                        try { seg.ConstructionGeometry = true; } catch { }
+                    }
+                }
+
+                SetSketchDatabaseMode(doc, false);
+                if (activeSk != null)
+                {
+                    IFeature skFeat = activeSk as IFeature;
+                    if (skFeat != null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(sketchName))
+                        {
+                            try { skFeat.Name = sketchName.Trim(); } catch { }
+                        }
+                        actualName = skFeat.Name;
+                    }
+                }
+
+                doc.ClearSelection2(true);
+                doc.SketchManager.Insert3DSketch(true);
+            }
+            finally
+            {
+                SetSketchDatabaseMode(doc, false);
+                try { app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal); } catch { }
+            }
+
+            if (string.IsNullOrEmpty(actualName))
+            {
+                IFeature lastSk = FindLastSketchFeature(doc, null);
+                if (lastSk != null) actualName = lastSk.Name;
+            }
+
+            double dx = endMm[0] - startMm[0];
+            double dy = endMm[1] - startMm[1];
+            double dz = endMm[2] - startMm[2];
+            double lenMm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+
+            return new Dictionary<string, object>
+            {
+                { "success", lineOk },
+                { "status", lineOk ? "Basarili" : "Sorunlu" },
+                { "sketch_name", actualName },
+                { "length_mm", Math.Round(lenMm, 4) },
+                { "construction", construction },
+                { "start_mm", new double[] { startMm[0], startMm[1], startMm[2] } },
+                { "end_mm", new double[] { endMm[0], endMm[1], endMm[2] } }
+            };
+        }
+
+        // 7b2c. Create a Reference Plane passing through origin_mm with normal toward normal_target_mm or normal_dir
+        public Dictionary<string, object> CreatePlaneFromPoints(
+            double[] originMm,
+            double[] normalTargetMm,
+            double[] normalDir,
+            string planeName)
+        {
+            if (originMm == null || originMm.Length < 3)
+            {
+                throw new ArgumentException("origin_mm [x, y, z] belirtilmelidir.");
+            }
+
+            double[] n;
+            if (normalTargetMm != null && normalTargetMm.Length >= 3)
+            {
+                n = new double[]
+                {
+                    normalTargetMm[0] - originMm[0],
+                    normalTargetMm[1] - originMm[1],
+                    normalTargetMm[2] - originMm[2]
+                };
+            }
+            else if (normalDir != null && normalDir.Length >= 3)
+            {
+                n = new double[] { normalDir[0], normalDir[1], normalDir[2] };
+            }
+            else
+            {
+                throw new ArgumentException("normal_target_mm veya normal_dir belirtilmelidir.");
+            }
+
+            double nLen = Math.Sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (nLen < 1e-9)
+            {
+                throw new ArgumentException("Duzlem normal vektoru sifir olamaz.");
+            }
+            Normalize3D(n);
+
+            double[] tmp = Math.Abs(n[0]) < 0.9 ? new double[] { 1.0, 0.0, 0.0 } : new double[] { 0.0, 1.0, 0.0 };
+            double[] v = CrossProduct3D(n, tmp);
+            Normalize3D(v);
+            double[] u = CrossProduct3D(v, n);
+            Normalize3D(u);
+
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            double[] oM = new double[] { MmToMeters(originMm[0]), MmToMeters(originMm[1]), MmToMeters(originMm[2]) };
+            double spanM = 0.05;
+            double[] p1M = new double[] { oM[0] + spanM * u[0], oM[1] + spanM * u[1], oM[2] + spanM * u[2] };
+            double[] p2M = new double[] { oM[0] + spanM * v[0], oM[1] + spanM * v[1], oM[2] + spanM * v[2] };
+
+            IFeature helperSkFeat = null;
+            ISketchPoint sp0 = null, sp1 = null, sp2 = null;
+            bool prevInputDimVal = false;
+            try
+            {
+                prevInputDimVal = app.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate);
+                app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
+            }
+            catch { }
+
+            try
+            {
+                doc.ClearSelection2(true);
+                doc.SketchManager.Insert3DSketch(true);
+                ISketch activeSk = doc.SketchManager.ActiveSketch as ISketch;
+                SetSketchDatabaseMode(doc, true);
+                sp0 = doc.SketchManager.CreatePoint(oM[0], oM[1], oM[2]) as ISketchPoint;
+                sp1 = doc.SketchManager.CreatePoint(p1M[0], p1M[1], p1M[2]) as ISketchPoint;
+                sp2 = doc.SketchManager.CreatePoint(p2M[0], p2M[1], p2M[2]) as ISketchPoint;
+                SetSketchDatabaseMode(doc, false);
+                if (activeSk != null)
+                {
+                    helperSkFeat = activeSk as IFeature;
+                    if (helperSkFeat != null && !string.IsNullOrWhiteSpace(planeName))
+                    {
+                        try { helperSkFeat.Name = planeName.Trim() + "_RefPts"; } catch { }
+                    }
+                }
+                doc.ClearSelection2(true);
+                doc.SketchManager.Insert3DSketch(true);
+            }
+            finally
+            {
+                SetSketchDatabaseMode(doc, false);
+                try { app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal); } catch { }
+            }
+
+            if (helperSkFeat == null)
+            {
+                helperSkFeat = FindLastSketchFeature(doc, null);
+            }
+
+            IFeature createdPlane = null;
+            IFeatureManager featMgr;
+            IModelView modView;
+            FreezeViewportAndTree(doc, out featMgr, out modView);
+            try
+            {
+                ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                SelectData sd0 = selMgr.CreateSelectData(); if (sd0 != null) sd0.Mark = 0;
+                SelectData sd1 = selMgr.CreateSelectData(); if (sd1 != null) sd1.Mark = 1;
+                SelectData sd2 = selMgr.CreateSelectData(); if (sd2 != null) sd2.Mark = 2;
+
+                doc.ClearSelection2(true);
+                bool selOk = (sp0 != null && sp1 != null && sp2 != null)
+                    && sp0.Select4(false, sd0)
+                    && sp1.Select4(true, sd1)
+                    && sp2.Select4(true, sd2);
+
+                if (!selOk && helperSkFeat != null)
+                {
+                    ISketch skObj = helperSkFeat.GetSpecificFeature2() as ISketch;
+                    object[] pts = skObj != null ? skObj.GetSketchPoints2() as object[] : null;
+                    if (pts != null && pts.Length >= 3)
+                    {
+                        doc.ClearSelection2(true);
+                        SelectData[] marks = new SelectData[] { sd0, sd1, sd2 };
+                        int picked = 0;
+                        for (int i = pts.Length - 1; i >= 0 && picked < 3; i--)
+                        {
+                            ISketchPoint pt = pts[i] as ISketchPoint;
+                            if (pt != null && pt.Select4(picked > 0, marks[picked]))
+                            {
+                                picked++;
+                            }
+                        }
+                        selOk = picked == 3;
+                    }
+                }
+
+                if (!selOk)
+                {
+                    throw new InvalidOperationException("3B referans noktalari duzlem olusturmak icin secilemedi.");
+                }
+
+                int cCoin = (int)swRefPlaneReferenceConstraints_e.swRefPlaneReferenceConstraint_Coincident;
+                createdPlane = doc.FeatureManager.InsertRefPlane(cCoin, 0.0, cCoin, 0.0, cCoin, 0.0) as IFeature;
+                if (createdPlane == null)
+                {
+                    // Fallback with Mark=0 for all three points
+                    doc.ClearSelection2(true);
+                    if (sp0 != null && sp1 != null && sp2 != null
+                        && sp0.Select4(false, sd0) && sp1.Select4(true, sd0) && sp2.Select4(true, sd0))
+                    {
+                        object rpObj = doc.CreatePlaneThru3Points3(true);
+                        createdPlane = rpObj as IFeature;
+                    }
+                }
+                if (createdPlane == null)
+                {
+                    throw new InvalidOperationException("3 noktadan referans duzlemi (InsertRefPlane) olusturulamadi.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(planeName))
+                {
+                    try { createdPlane.Name = planeName.Trim(); } catch { }
+                }
+
+                if (helperSkFeat != null)
+                {
+                    try
+                    {
+                        doc.ClearSelection2(true);
+                        helperSkFeat.Select2(false, 0);
+                        doc.BlankSketch();
+                    }
+                    catch { }
+                }
+
+                doc.ClearSelection2(true);
+            }
+            finally
+            {
+                RestoreViewportAndTree(featMgr, modView);
+            }
+
+            bool isWarning = false;
+            int errCode = 0;
+            try { errCode = createdPlane.GetErrorCode2(out isWarning); } catch { }
+
+            var result = new Dictionary<string, object>();
+            result["success"] = errCode == 0;
+            result["status"] = errCode == 0 ? "Basarili" : "Sorunlu";
+            result["plane_name"] = createdPlane.Name;
+            result["feature_name"] = createdPlane.Name;
+            result["helper_sketch"] = helperSkFeat != null ? helperSkFeat.Name : "";
+            result["requested_origin_mm"] = new double[] { originMm[0], originMm[1], originMm[2] };
+            result["requested_normal"] = new double[] { Math.Round(n[0], 6), Math.Round(n[1], 6), Math.Round(n[2], 6) };
+            PopulatePlanePoseInfo(app, createdPlane, result, n);
+            result["rebuild_healthy"] = errCode == 0;
+            result["error_code"] = errCode;
+            result["is_warning"] = isWarning;
+            return result;
+        }
+
+        // 7b2d. Mirror features or solid bodies across a Reference Plane (InsertMirrorFeature2)
+        public Dictionary<string, object> MirrorFeatures(
+            string mirrorPlane,
+            List<string> featureNames,
+            List<string> bodyNames,
+            bool geometryPattern,
+            bool merge,
+            string featureName)
+        {
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            string planeReq = string.IsNullOrWhiteSpace(mirrorPlane) ? "Right" : mirrorPlane.Trim();
+            string resolvedPlaneName;
+            IFeature planeFeat = FindReferencePlane(doc, planeReq, out resolvedPlaneName, IsCanonicalPlaneAlias(planeReq));
+            if (planeFeat == null)
+            {
+                throw new InvalidOperationException("Aynalama duzlemi bulunamadi: " + planeReq);
+            }
+
+            bool mirrorFeaturesMode = featureNames != null && featureNames.Count > 0;
+            bool mirrorBodiesMode = !mirrorFeaturesMode && bodyNames != null && bodyNames.Count > 0;
+            if (!mirrorFeaturesMode && !mirrorBodiesMode)
+            {
+                throw new ArgumentException("Aynalanacak feature_names veya body_names belirtilmelidir.");
+            }
+
+            var targetFeats = new List<IFeature>();
+            var targetBodies = new List<IBody2>();
+            if (mirrorFeaturesMode)
+            {
+                foreach (string fn in featureNames)
+                {
+                    if (string.IsNullOrWhiteSpace(fn)) continue;
+                    IFeature f = FindFeatureByName(doc, fn.Trim());
+                    if (f == null) throw new InvalidOperationException("Aynalanacak unsur bulunamadi: " + fn);
+                    targetFeats.Add(f);
+                }
+            }
+            else
+            {
+                IPartDoc part = (IPartDoc)doc;
+                object[] rawBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+                var allBodies = new List<IBody2>();
+                if (rawBodies != null)
+                {
+                    foreach (object bo in rawBodies)
+                    {
+                        IBody2 b = bo as IBody2;
+                        if (b != null) allBodies.Add(b);
+                    }
+                }
+                foreach (string bn in bodyNames)
+                {
+                    if (string.IsNullOrWhiteSpace(bn)) continue;
+                    IBody2 found = null;
+                    foreach (IBody2 b in allBodies)
+                    {
+                        if (string.Equals(b.Name, bn.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = b;
+                            break;
+                        }
+                    }
+                    if (found == null) throw new InvalidOperationException("Aynalanacak govde bulunamadi: " + bn);
+                    targetBodies.Add(found);
+                }
+            }
+
+            IFeature mirrorFeat = null;
+            bool usedGeomPattern = geometryPattern;
+            IFeatureManager featMgr;
+            IModelView modView;
+            FreezeViewportAndTree(doc, out featMgr, out modView);
+            try
+            {
+                ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                if (mirrorFeaturesMode)
+                {
+                    bool[] geomTries = geometryPattern ? new bool[] { true } : new bool[] { false, true };
+                    foreach (bool tryGeom in geomTries)
+                    {
+                        doc.ClearSelection2(true);
+                        if (!planeFeat.Select2(false, 2))
+                        {
+                            throw new InvalidOperationException("Aynalama duzlemi secilemedi: " + resolvedPlaneName);
+                        }
+                        foreach (IFeature tf in targetFeats)
+                        {
+                            if (!tf.Select2(true, 1))
+                            {
+                                throw new InvalidOperationException("Aynalanacak unsur secilemedi: " + tf.Name);
+                            }
+                        }
+                        mirrorFeat = doc.FeatureManager.InsertMirrorFeature2(
+                            false,
+                            tryGeom,
+                            false,
+                            false,
+                            (int)swFeatureScope_e.swFeatureScope_AllBodies);
+                        if (mirrorFeat != null)
+                        {
+                            bool fw = false;
+                            int ec = 0;
+                            try { ec = mirrorFeat.GetErrorCode2(out fw); } catch { }
+                            if (ec == 0)
+                            {
+                                usedGeomPattern = tryGeom;
+                                break;
+                            }
+                            try { mirrorFeat.Select2(false, 0); doc.Extension.DeleteSelection2(0); } catch { }
+                            mirrorFeat = null;
+                        }
+                    }
+                }
+                else
+                {
+                    doc.ClearSelection2(true);
+                    if (!planeFeat.Select2(false, 2))
+                    {
+                        throw new InvalidOperationException("Aynalama duzlemi secilemedi: " + resolvedPlaneName);
+                    }
+                    SelectData sdBody = selMgr.CreateSelectData();
+                    if (sdBody != null) sdBody.Mark = 256;
+                    foreach (IBody2 tb in targetBodies)
+                    {
+                        if (!tb.Select2(true, sdBody))
+                        {
+                            throw new InvalidOperationException("Aynalanacak govde secilemedi: " + tb.Name);
+                        }
+                    }
+                    mirrorFeat = doc.FeatureManager.InsertMirrorFeature2(
+                        true,
+                        false,
+                        merge,
+                        false,
+                        (int)swFeatureScope_e.swFeatureScope_AllBodies);
+                }
+
+                if (mirrorFeat == null)
+                {
+                    doc.ClearSelection2(true);
+                    throw new InvalidOperationException("Aynalama islemi (InsertMirrorFeature2) basarisiz oldu.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { mirrorFeat.Name = featureName.Trim(); } catch { }
+                }
+
+                doc.ClearSelection2(true);
+            }
+            finally
+            {
+                RestoreViewportAndTree(featMgr, modView);
+            }
+
+            doc.ForceRebuild3(false);
+            doc.ViewZoomtofit2();
+
+            bool isWarning = false;
+            int errCode = 0;
+            try { errCode = mirrorFeat.GetErrorCode2(out isWarning); } catch { }
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+            bool healthy = (errCode == 0) && (rebuildErrors.Count == 0);
+
+            var result = new Dictionary<string, object>();
+            result["success"] = healthy;
+            result["status"] = healthy ? "Basarili" : "Sorunlu";
+            result["feature_name"] = mirrorFeat.Name;
+            result["feature_type"] = mirrorFeat.GetTypeName2();
+            result["mirror_plane"] = resolvedPlaneName;
+            result["mode"] = mirrorFeaturesMode ? "features" : "bodies";
+            result["geometry_pattern_used"] = usedGeomPattern;
+            result["rebuild_healthy"] = healthy;
+            result["error_code"] = errCode;
+            result["is_warning"] = isWarning;
+            if (rebuildErrors.Count > 0) result["rebuild_errors"] = rebuildErrors;
+            result["geometry_summary"] = GetSolidGeometrySummary(doc);
+            return result;
+        }
+
+        // 7b2e. Rename an existing feature in the active document
+        public Dictionary<string, object> RenameFeature(string currentName, string newName)
+        {
+            if (string.IsNullOrWhiteSpace(currentName) || string.IsNullOrWhiteSpace(newName))
+            {
+                throw new ArgumentException("current_name ve new_name belirtilmelidir.");
+            }
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null)
+            {
+                throw new InvalidOperationException("Aktif bir SolidWorks belgesi yok.");
+            }
+            IFeature feat = FindFeatureByName(doc, currentName.Trim());
+            if (feat == null)
+            {
+                throw new InvalidOperationException("Unsur bulunamadi: " + currentName);
+            }
+            string oldName = feat.Name;
+            feat.Name = newName.Trim();
+            return new Dictionary<string, object>
+            {
+                { "success", string.Equals(feat.Name, newName.Trim(), StringComparison.OrdinalIgnoreCase) },
+                { "old_name", oldName },
+                { "feature_name", feat.Name },
+                { "feature_type", feat.GetTypeName2() }
+            };
+        }
+
+        // 7b2f. Delete named features cleanly from active document
+        public Dictionary<string, object> DeleteFeatures(
+            List<string> featureNames,
+            bool deleteAbsorbed,
+            bool deleteChildren)
+        {
+            if (featureNames == null || featureNames.Count == 0)
+            {
+                throw new ArgumentException("Silinecek feature_names listesi bos olamaz.");
+            }
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null)
+            {
+                throw new InvalidOperationException("Aktif bir SolidWorks belgesi yok.");
+            }
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            int opts = 0;
+            if (deleteAbsorbed) opts |= (int)swDeleteSelectionOptions_e.swDelete_Absorbed;
+            if (deleteChildren) opts |= (int)swDeleteSelectionOptions_e.swDelete_Children;
+
+            var deleted = new List<string>();
+            var notFound = new List<string>();
+            var failed = new List<string>();
+
+            foreach (string rawName in featureNames)
+            {
+                if (string.IsNullOrWhiteSpace(rawName)) continue;
+                string fn = rawName.Trim();
+                IFeature feat = FindFeatureByName(doc, fn);
+                if (feat == null)
+                {
+                    notFound.Add(fn);
+                    continue;
+                }
+                doc.ClearSelection2(true);
+                if (feat.Select2(false, 0) && doc.Extension.DeleteSelection2(opts))
+                {
+                    deleted.Add(fn);
+                }
+                else
+                {
+                    failed.Add(fn);
+                }
+                doc.ClearSelection2(true);
+            }
+
+            doc.ForceRebuild3(false);
+            doc.ViewZoomtofit2();
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+
+            return new Dictionary<string, object>
+            {
+                { "success", failed.Count == 0 && rebuildErrors.Count == 0 },
+                { "deleted", deleted },
+                { "not_found", notFound },
+                { "failed", failed },
+                { "rebuild_healthy", rebuildErrors.Count == 0 },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        // 7b3. List all solid bodies in active Part document
+        public Dictionary<string, object> ListBodies()
+        {
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] bodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            var list = new List<Dictionary<string, object>>();
+
+            if (bodies != null)
+            {
+                foreach (object bObj in bodies)
+                {
+                    IBody2 body = bObj as IBody2;
+                    if (body == null) continue;
+                    var info = new Dictionary<string, object>();
+                    info["name"] = body.Name;
+                    info["face_count"] = body.GetFaceCount();
+                    info["edge_count"] = body.GetEdgeCount();
+                    try
+                    {
+                        double[] mp = body.GetMassProperties(0.0) as double[];
+                        if (mp != null && mp.Length >= 5)
+                        {
+                            info["center_mm"] = new double[] { MetersToMm(mp[0]), MetersToMm(mp[1]), MetersToMm(mp[2]) };
+                            info["volume_mm3"] = Math.Round(mp[3] * 1e9, 2);
+                            info["surface_area_mm2"] = Math.Round(mp[4] * 1e6, 2);
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        double[] box = body.GetBodyBox() as double[];
+                        if (box != null && box.Length >= 6)
+                        {
+                            info["min_point_mm"] = new double[] { MetersToMm(box[0]), MetersToMm(box[1]), MetersToMm(box[2]) };
+                            info["max_point_mm"] = new double[] { MetersToMm(box[3]), MetersToMm(box[4]), MetersToMm(box[5]) };
+                        }
+                    }
+                    catch { }
+                    list.Add(info);
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "success", true },
+                { "status", "Basarili" },
+                { "solid_body_count", list.Count },
+                { "bodies", list }
+            };
+        }
+
+        // 7b4. Boolean Combine Bodies (Subtract / Add / Intersect) using InsertCombineFeature
+        public Dictionary<string, object> CombineBodies(
+            string operation,
+            string mainBodyName,
+            List<string> toolBodyNames,
+            string featureName)
+        {
+            string opNorm = (operation ?? "subtract").Trim().ToLowerInvariant();
+            int opType;
+            if (opNorm == "subtract" || opNorm == "cut")
+                opType = (int)swBodyOperationType_e.SWBODYCUT;
+            else if (opNorm == "add" || opNorm == "join" || opNorm == "union")
+                opType = (int)swBodyOperationType_e.SWBODYADD;
+            else if (opNorm == "intersect" || opNorm == "common")
+                opType = (int)swBodyOperationType_e.SWBODYINTERSECT;
+            else
+                throw new ArgumentException("Gecersiz combine operation: " + operation + " (subtract | add | intersect).");
+
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] rawBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (rawBodies == null || rawBodies.Length < 2)
+            {
+                throw new InvalidOperationException("Combine islemi icin en az 2 kati govde gereklidir.");
+            }
+
+            var allBodies = new List<IBody2>();
+            foreach (object o in rawBodies)
+            {
+                IBody2 b = o as IBody2;
+                if (b != null) allBodies.Add(b);
+            }
+
+            IBody2 mainBody = null;
+            if (!string.IsNullOrWhiteSpace(mainBodyName))
+            {
+                foreach (IBody2 b in allBodies)
+                {
+                    if (string.Equals(b.Name, mainBodyName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        mainBody = b;
+                        break;
+                    }
+                }
+                if (mainBody == null)
+                {
+                    throw new InvalidOperationException("main_body bulunamadi: " + mainBodyName);
+                }
+            }
+            else
+            {
+                // Pick largest volume body as main body
+                double bestVol = -1.0;
+                foreach (IBody2 b in allBodies)
+                {
+                    double vol = 0.0;
+                    try
+                    {
+                        double[] mp = b.GetMassProperties(0.0) as double[];
+                        if (mp != null && mp.Length >= 4) vol = mp[3];
+                    }
+                    catch { }
+                    if (vol > bestVol)
+                    {
+                        bestVol = vol;
+                        mainBody = b;
+                    }
+                }
+            }
+
+            var toolBodies = new List<IBody2>();
+            if (toolBodyNames != null && toolBodyNames.Count > 0)
+            {
+                foreach (string tName in toolBodyNames)
+                {
+                    IBody2 found = null;
+                    foreach (IBody2 b in allBodies)
+                    {
+                        if (string.Equals(b.Name, tName.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = b;
+                            break;
+                        }
+                    }
+                    if (found == null) throw new InvalidOperationException("tool_body bulunamadi: " + tName);
+                    if (!object.ReferenceEquals(found, mainBody)) toolBodies.Add(found);
+                }
+            }
+            else
+            {
+                foreach (IBody2 b in allBodies)
+                {
+                    if (!object.ReferenceEquals(b, mainBody)) toolBodies.Add(b);
+                }
+            }
+
+            if (toolBodies.Count == 0)
+            {
+                throw new InvalidOperationException("Combine icin tool_bodies bulunamadi.");
+            }
+
+            IFeature combFeat = null;
+            IFeatureManager featMgr;
+            IModelView modView;
+            FreezeViewportAndTree(doc, out featMgr, out modView);
+            try
+            {
+                doc.ClearSelection2(true);
+                if (opType == (int)swBodyOperationType_e.SWBODYCUT)
+                {
+                    object[] toolArr = new object[toolBodies.Count];
+                    for (int i = 0; i < toolBodies.Count; i++) toolArr[i] = toolBodies[i];
+                    combFeat = doc.FeatureManager.InsertCombineFeature(opType, (Body2)mainBody, toolArr);
+
+                    if (combFeat == null)
+                    {
+                        // Fallback: Mark=1 main, Mark=2 tools
+                        doc.ClearSelection2(true);
+                        ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                        SelectData sdMain = selMgr.CreateSelectData();
+                        if (sdMain != null) sdMain.Mark = 1;
+                        mainBody.Select2(false, sdMain);
+
+                        SelectData sdTool = selMgr.CreateSelectData();
+                        if (sdTool != null) sdTool.Mark = 2;
+                        foreach (IBody2 tb in toolBodies) tb.Select2(true, sdTool);
+
+                        combFeat = doc.FeatureManager.InsertCombineFeature(opType, null, new object[0]);
+                    }
+                }
+                else
+                {
+                    object[] addArr = new object[toolBodies.Count + 1];
+                    addArr[0] = mainBody;
+                    for (int i = 0; i < toolBodies.Count; i++) addArr[i + 1] = toolBodies[i];
+                    combFeat = doc.FeatureManager.InsertCombineFeature(opType, null, addArr);
+
+                    if (combFeat == null)
+                    {
+                        doc.ClearSelection2(true);
+                        ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                        SelectData sd = selMgr.CreateSelectData();
+                        if (sd != null) sd.Mark = 2;
+                        mainBody.Select2(false, sd);
+                        foreach (IBody2 tb in toolBodies) tb.Select2(true, sd);
+                        combFeat = doc.FeatureManager.InsertCombineFeature(opType, null, new object[0]);
+                    }
+                }
+
+                if (combFeat == null)
+                {
+                    doc.ClearSelection2(true);
+                    throw new InvalidOperationException("InsertCombineFeature basarisiz oldu (" + opNorm + "). Govdelerin gercekten kesistiginden emin olun.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(featureName))
+                {
+                    try { combFeat.Name = featureName.Trim(); } catch { }
+                }
+                doc.ClearSelection2(true);
+            }
+            finally
+            {
+                RestoreViewportAndTree(featMgr, modView);
+            }
+
+            doc.ViewZoomtofit2();
+
+            bool isWarning = false;
+            int errCode = 0;
+            try { errCode = combFeat.GetErrorCode2(out isWarning); } catch { }
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+            bool healthy = (errCode == 0) && (rebuildErrors.Count == 0);
+
+            return new Dictionary<string, object>
+            {
+                { "success", healthy },
+                { "status", healthy ? "Basarili" : "Sorunlu" },
+                { "operation", opNorm },
+                { "feature_name", combFeat.Name },
+                { "tool_count", toolBodies.Count },
+                { "rebuild_healthy", healthy },
+                { "error_code", errCode },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        // 7b5. Filtered & Per-Edge Safe Fillet for CFD smoothing
+        public Dictionary<string, object> FilletEdgesSafe(
+            double radiusMm,
+            List<double[]> edgeCoordinatesMm,
+            bool selectAllSharpEdges,
+            double[] minXyzMm,
+            double[] maxXyzMm,
+            double minAngleDeg,
+            double maxAngleDeg,
+            double minEdgeLengthMm,
+            List<double> fallbackRadiiMm,
+            bool perEdgeFallback,
+            double maxSeconds = 45.0)
+        {
+            if (radiusMm <= 0.0) throw new ArgumentException("radius_mm > 0 olmalidir.");
+            Stopwatch sw = Stopwatch.StartNew();
+            double budgetSeconds = (maxSeconds > 0.0 && !double.IsNaN(maxSeconds) && !double.IsInfinity(maxSeconds))
+                ? Math.Min(maxSeconds, 120.0)
+                : 45.0;
+
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null) doc.SketchManager.InsertSketch(true);
+
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "FilletEdgesSafe called: radiusMm={0}, coordCount={1}, selectAllSharp={2}, budget={3:0.#}s",
+                radiusMm, edgeCoordinatesMm != null ? edgeCoordinatesMm.Count : 0, selectAllSharpEdges, budgetSeconds));
+            CadHudOverlay.UpdateStatus(
+                "ÇİZİYOR",
+                "Güvenli kenar radyüsü uygulanıyor...",
+                string.Format(CultureInfo.InvariantCulture, "R={0:0.##} mm (bütçe {1:0}s)", radiusMm, budgetSeconds),
+                70);
+
+            bool needSharpCheck = (edgeCoordinatesMm == null || edgeCoordinatesMm.Count == 0);
+            List<EdgeCandidate> candidates = CollectBodyEdgeCandidates(doc, needSharpCheck);
+            var matched = new List<EdgeCandidate>();
+
+            if (edgeCoordinatesMm != null && edgeCoordinatesMm.Count > 0)
+            {
+                foreach (double[] coord in edgeCoordinatesMm)
+                {
+                    ThrowIfCancelled();
+                    if (coord == null || coord.Length < 3) continue;
+                    double tx = MmToMeters(coord[0]), ty = MmToMeters(coord[1]), tz = MmToMeters(coord[2]);
+                    EdgeCandidate best = null;
+                    double bestD = double.MaxValue;
+                    foreach (EdgeCandidate c in candidates)
+                    {
+                        if (c.MidpointM == null) continue;
+                        double d = Math.Sqrt(Math.Pow(c.MidpointM[0] - tx, 2) + Math.Pow(c.MidpointM[1] - ty, 2) + Math.Pow(c.MidpointM[2] - tz, 2));
+                        if (d < bestD) { bestD = d; best = c; }
+                    }
+                    if (best != null && !best.Selected)
+                    {
+                        best.Selected = true;
+                        matched.Add(best);
+                    }
+                }
+            }
+            else if (selectAllSharpEdges || minXyzMm != null || maxXyzMm != null)
+            {
+                foreach (EdgeCandidate c in candidates)
+                {
+                    ThrowIfCancelled();
+                    if (!c.IsSharp || c.MidpointM == null) continue;
+                    double mx = MetersToMm(c.MidpointM[0]), my = MetersToMm(c.MidpointM[1]), mz = MetersToMm(c.MidpointM[2]);
+                    if (minXyzMm != null && minXyzMm.Length >= 3)
+                    {
+                        if (mx < minXyzMm[0] || my < minXyzMm[1] || mz < minXyzMm[2]) continue;
+                    }
+                    if (maxXyzMm != null && maxXyzMm.Length >= 3)
+                    {
+                        if (mx > maxXyzMm[0] || my > maxXyzMm[1] || mz > maxXyzMm[2]) continue;
+                    }
+                    if (minEdgeLengthMm > 0.0)
+                    {
+                        double lenMm = ComputeEdgeLengthMm(c.Edge);
+                        if (lenMm < minEdgeLengthMm) continue;
+                    }
+                    if (minAngleDeg > 0.0 || maxAngleDeg < 180.0)
+                    {
+                        double ang = ComputeEdgeInteriorAngleDeg(c.Edge, c.MidpointM);
+                        if (ang >= 0.0 && (ang < minAngleDeg || ang > maxAngleDeg)) continue;
+                    }
+                    matched.Add(c);
+                }
+            }
+
+            if (matched.Count == 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "success", false }, { "status", "KenarBulunamadi" },
+                    { "matched_count", 0 }, { "succeeded_count", 0 }, { "failed_count", 0 },
+                    { "elapsed_ms", sw.ElapsedMilliseconds }
+                };
+            }
+
+            var createdFeatures = new List<string>();
+            var failedMidpoints = new List<double[]>();
+            int succeededEdges = 0;
+            bool timedOut = false;
+
+            ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+            SelectData selData = selMgr.CreateSelectData();
+            if (selData != null) selData.Mark = 1;
+
+            Func<List<EdgeCandidate>, double, IFeature> tryFillet = (List<EdgeCandidate> edgesToDo, double rMm) =>
+            {
+                IFeature f = null;
+                IFeatureManager fm;
+                IModelView mv;
+                FreezeViewportAndTree(doc, out fm, out mv);
+                try
+                {
+                    double rM = MmToMeters(rMm);
+                    int[] opts = new int[]
+                    {
+                        (int)swFeatureFilletOptions_e.swFeatureFilletUniformRadius | (int)swFeatureFilletOptions_e.swFeatureFilletPropagate,
+                        (int)swFeatureFilletOptions_e.swFeatureFilletUniformRadius,
+                        0
+                    };
+                    foreach (int opt in opts)
+                    {
+                        ThrowIfCancelled();
+                        ReselectEdgeCandidates(doc, edgesToDo, selData);
+                        object fo = doc.FeatureManager.FeatureFillet3(
+                            opt, rM, 0.0, 0.0,
+                            (int)swFeatureFilletType_e.swFeatureFilletType_Simple,
+                            (int)swFilletOverFlowType_e.swFilletOverFlowType_Default,
+                            (int)swFeatureFilletProfileType_e.swFeatureFilletCircular,
+                            null, null, null, null, null, null, null);
+                        f = fo as IFeature;
+                        if (f != null)
+                        {
+                            bool iw = false;
+                            int ec = 0;
+                            try { ec = f.GetErrorCode2(out iw); } catch { }
+                            if (ec == 0) break;
+                            try { f.Select2(false, 0); doc.Extension.DeleteSelection2(0); } catch { }
+                            f = null;
+                        }
+                    }
+                    doc.ClearSelection2(true);
+                }
+                finally
+                {
+                    RestoreViewportAndTree(fm, mv);
+                }
+                return f;
+            };
+
+            IFeature batchFeat = tryFillet(matched, radiusMm);
+            if (batchFeat != null)
+            {
+                createdFeatures.Add(batchFeat.Name);
+                succeededEdges = matched.Count;
+            }
+            else if (perEdgeFallback)
+            {
+                var radiiToTry = new List<double> { radiusMm };
+                if (fallbackRadiiMm != null)
+                {
+                    foreach (double fr in fallbackRadiiMm) if (fr > 0.0) radiiToTry.Add(fr);
+                }
+                var targetMidsMm = new List<double[]>();
+                foreach (EdgeCandidate c in matched)
+                {
+                    targetMidsMm.Add(new double[] { MetersToMm(c.MidpointM[0]), MetersToMm(c.MidpointM[1]), MetersToMm(c.MidpointM[2]) });
+                }
+
+                // Reuse candidate midpoints without calling expensive IsSharpSolidEdge; refresh only after a topology-changing fillet succeeds.
+                List<EdgeCandidate> cachedPool = CollectBodyEdgeCandidates(doc, false);
+                bool topologyDirty = false;
+
+                for (int ti = 0; ti < targetMidsMm.Count; ti++)
+                {
+                    ThrowIfCancelled();
+                    double[] tm = targetMidsMm[ti];
+                    if (sw.Elapsed.TotalSeconds >= budgetSeconds)
+                    {
+                        timedOut = true;
+                        for (int rem = ti; rem < targetMidsMm.Count; rem++)
+                        {
+                            failedMidpoints.Add(targetMidsMm[rem]);
+                        }
+                        Logger.Warn("FilletEdgesSafe exceeded time budget (" + budgetSeconds + "s). Stopping fallback early.");
+                        break;
+                    }
+
+                    if (topologyDirty)
+                    {
+                        cachedPool = CollectBodyEdgeCandidates(doc, false);
+                        topologyDirty = false;
+                    }
+
+                    EdgeCandidate best = null;
+                    double bestD = double.MaxValue;
+                    double tx = MmToMeters(tm[0]), ty = MmToMeters(tm[1]), tz = MmToMeters(tm[2]);
+                    foreach (EdgeCandidate fc in cachedPool)
+                    {
+                        if (fc.MidpointM == null) continue;
+                        double d = Math.Sqrt(Math.Pow(fc.MidpointM[0] - tx, 2) + Math.Pow(fc.MidpointM[1] - ty, 2) + Math.Pow(fc.MidpointM[2] - tz, 2));
+                        if (d < bestD) { bestD = d; best = fc; }
+                    }
+                    if (best == null || MetersToMm(bestD) > 2.0) continue;
+
+                    bool ok = false;
+                    foreach (double rTry in radiiToTry)
+                    {
+                        ThrowIfCancelled();
+                        if (sw.Elapsed.TotalSeconds >= budgetSeconds)
+                        {
+                            timedOut = true;
+                            break;
+                        }
+                        IFeature ef = tryFillet(new List<EdgeCandidate> { best }, rTry);
+                        if (ef != null)
+                        {
+                            createdFeatures.Add(ef.Name + "(R" + rTry.ToString("0.#", CultureInfo.InvariantCulture) + ")");
+                            succeededEdges++;
+                            topologyDirty = true;
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) failedMidpoints.Add(tm);
+                    if (timedOut)
+                    {
+                        for (int rem = ti + 1; rem < targetMidsMm.Count; rem++)
+                        {
+                            failedMidpoints.Add(targetMidsMm[rem]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            doc.ViewZoomtofit2();
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "FilletEdgesSafe finished in {0} ms: matched={1}, succeeded={2}, failed={3}, timedOut={4}",
+                sw.ElapsedMilliseconds, matched.Count, succeededEdges, failedMidpoints.Count, timedOut));
+            return new Dictionary<string, object>
+            {
+                { "success", createdFeatures.Count > 0 },
+                { "status", timedOut ? "ZamanButcesiAsildi" : (createdFeatures.Count > 0 ? "Basarili" : "Sorunlu") },
+                { "timed_out", timedOut },
+                { "budget_seconds", budgetSeconds },
+                { "elapsed_ms", sw.ElapsedMilliseconds },
+                { "matched_count", matched.Count },
+                { "succeeded_count", succeededEdges },
+                { "failed_count", failedMidpoints.Count },
+                { "created_features", createdFeatures },
+                { "failed_midpoints_mm", failedMidpoints },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        private sealed class FaceNormCache
+        {
+            public bool IsPlane;
+            public double[] PlaneNormal;
+            public ISurface Surface;
+        }
+
+        private static long GetComObjectKey(object comObj)
+        {
+            if (comObj == null) return 0;
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                ptr = Marshal.GetIUnknownForObject(comObj);
+                return ptr.ToInt64();
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    try { Marshal.Release(ptr); } catch { }
+                }
+            }
+        }
+
+        private static void ComputeEdgeLengthAndMidpointMm(IEdge edge, out double lenMm, out double[] midM)
+        {
+            lenMm = 0.0;
+            midM = null;
+            if (edge == null) return;
+
+            try
+            {
+                ICurve curve = edge.GetCurve() as ICurve;
+                ICurveParamData cpd = edge.GetCurveParams3() as ICurveParamData;
+                if (curve != null && cpd != null)
+                {
+                    double uMin = cpd.UMinValue;
+                    double uMax = cpd.UMaxValue;
+                    double lenM = curve.GetLength3(uMin, uMax);
+                    if (lenM > 0.0) lenMm = MetersToMm(lenM);
+                    double[] eval = curve.Evaluate2(0.5 * (uMin + uMax), 0) as double[];
+                    if (eval != null && eval.Length >= 3)
+                    {
+                        midM = new double[] { eval[0], eval[1], eval[2] };
+                    }
+                }
+            }
+            catch { }
+
+            if (lenMm <= 0.0 || midM == null)
+            {
+                try
+                {
+                    IVertex sv = edge.GetStartVertex() as IVertex;
+                    IVertex ev = edge.GetEndVertex() as IVertex;
+                    if (sv != null && ev != null)
+                    {
+                        double[] p1 = sv.GetPoint() as double[];
+                        double[] p2 = ev.GetPoint() as double[];
+                        if (p1 != null && p2 != null && p1.Length >= 3 && p2.Length >= 3)
+                        {
+                            if (lenMm <= 0.0)
+                            {
+                                lenMm = MetersToMm(Math.Sqrt(
+                                    Math.Pow(p2[0] - p1[0], 2) +
+                                    Math.Pow(p2[1] - p1[1], 2) +
+                                    Math.Pow(p2[2] - p1[2], 2)));
+                            }
+                            if (midM == null)
+                            {
+                                midM = new double[]
+                                {
+                                    0.5 * (p1[0] + p2[0]),
+                                    0.5 * (p1[1] + p2[1]),
+                                    0.5 * (p1[2] + p2[2])
+                                };
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (midM == null)
+            {
+                try
+                {
+                    double[] cp2 = edge.GetCurveParams2() as double[];
+                    if (cp2 != null && cp2.Length >= 6)
+                    {
+                        midM = new double[]
+                        {
+                            0.5 * (cp2[0] + cp2[3]),
+                            0.5 * (cp2[1] + cp2[4]),
+                            0.5 * (cp2[2] + cp2[5])
+                        };
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static double[] GetCachedFaceNormalAtPoint(IFace2 face, double[] ptM, Dictionary<long, FaceNormCache> cache)
+        {
+            if (face == null) return null;
+            long key = GetComObjectKey(face);
+            FaceNormCache entry = null;
+            if (key != 0 && cache != null && cache.TryGetValue(key, out entry))
+            {
+                if (entry.IsPlane && entry.PlaneNormal != null) return entry.PlaneNormal;
+                if (entry.Surface != null && ptM != null && ptM.Length >= 3)
+                {
+                    try
+                    {
+                        double[] eval = entry.Surface.EvaluateAtPoint(ptM[0], ptM[1], ptM[2]) as double[];
+                        if (eval != null && eval.Length >= 3)
+                        {
+                            double sign = face.FaceInSurfaceSense() ? -1.0 : 1.0;
+                            double[] n = new double[] { sign * eval[0], sign * eval[1], sign * eval[2] };
+                            Normalize3D(n);
+                            return n;
+                        }
+                    }
+                    catch { }
+                }
+                return EvaluateFaceNormalAtPoint(face, ptM);
+            }
+
+            entry = new FaceNormCache();
+            try
+            {
+                ISurface surf = face.GetSurface() as ISurface;
+                entry.Surface = surf;
+                if (surf != null && surf.IsPlane())
+                {
+                    entry.IsPlane = true;
+                    double[] fn = face.Normal as double[];
+                    if (fn != null && fn.Length >= 3)
+                    {
+                        double[] n = new double[] { fn[0], fn[1], fn[2] };
+                        Normalize3D(n);
+                        entry.PlaneNormal = n;
+                    }
+                }
+            }
+            catch { }
+
+            if (key != 0 && cache != null)
+            {
+                cache[key] = entry;
+            }
+
+            if (entry.IsPlane && entry.PlaneNormal != null) return entry.PlaneNormal;
+            if (entry.Surface != null && ptM != null && ptM.Length >= 3)
+            {
+                try
+                {
+                    double[] eval = entry.Surface.EvaluateAtPoint(ptM[0], ptM[1], ptM[2]) as double[];
+                    if (eval != null && eval.Length >= 3)
+                    {
+                        double sign = face.FaceInSurfaceSense() ? -1.0 : 1.0;
+                        double[] n = new double[] { sign * eval[0], sign * eval[1], sign * eval[2] };
+                        Normalize3D(n);
+                        return n;
+                    }
+                }
+                catch { }
+            }
+            return EvaluateFaceNormalAtPoint(face, ptM);
+        }
+
+        private static double ComputeEdgeInteriorAngleDegFast(
+            IEdge edge,
+            double[] midM,
+            Dictionary<long, FaceNormCache> cache,
+            out int adjacentFaceCount)
+        {
+            adjacentFaceCount = 0;
+            if (edge == null) return -1.0;
+            try
+            {
+                object[] adjFaces = edge.GetTwoAdjacentFaces2() as object[];
+                if (adjFaces == null) return -1.0;
+                IFace2 f1 = adjFaces.Length > 0 ? adjFaces[0] as IFace2 : null;
+                IFace2 f2 = adjFaces.Length > 1 ? adjFaces[1] as IFace2 : null;
+                if (f1 != null) adjacentFaceCount++;
+                if (f2 != null) adjacentFaceCount++;
+                if (f1 == null || f2 == null || midM == null || object.ReferenceEquals(f1, f2)) return -1.0;
+                double[] n1 = GetCachedFaceNormalAtPoint(f1, midM, cache);
+                double[] n2 = GetCachedFaceNormalAtPoint(f2, midM, cache);
+                if (n1 == null || n2 == null) return -1.0;
+                double dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2];
+                if (dot > 1.0) dot = 1.0;
+                if (dot < -1.0) dot = -1.0;
+                double normalAngleDeg = Math.Acos(dot) * 180.0 / Math.PI;
+                return 180.0 - normalAngleDeg;
+            }
+            catch
+            {
+                return -1.0;
+            }
+        }
+
+        private static void ComputeFastFaceCenterAndNormal(
+            IFace2 face,
+            ISurface surf,
+            string surfaceType,
+            double[] bboxMinMm,
+            double[] bboxMaxMm,
+            out double[] centerMm,
+            out double[] outNormal)
+        {
+            double cxM = MmToMeters(0.5 * (bboxMinMm[0] + bboxMaxMm[0]));
+            double cyM = MmToMeters(0.5 * (bboxMinMm[1] + bboxMaxMm[1]));
+            double czM = MmToMeters(0.5 * (bboxMinMm[2] + bboxMaxMm[2]));
+            double[] centerM = new double[] { cxM, cyM, czM };
+
+            if (surfaceType != "Plane" && surf != null)
+            {
+                try
+                {
+                    double[] uv = face.GetUVBounds() as double[];
+                    if (uv != null && uv.Length >= 4)
+                    {
+                        double uMid = 0.5 * (uv[0] + uv[1]);
+                        double vMid = 0.5 * (uv[2] + uv[3]);
+                        double[] ev = surf.Evaluate(uMid, vMid, 0, 0) as double[];
+                        if (ev != null && ev.Length >= 3)
+                        {
+                            centerM = new double[] { ev[0], ev[1], ev[2] };
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                double[] cp = face.GetClosestPointOn(centerM[0], centerM[1], centerM[2]) as double[];
+                if (cp != null && cp.Length >= 3)
+                {
+                    centerM = new double[] { cp[0], cp[1], cp[2] };
+                }
+            }
+            catch { }
+
+            outNormal = null;
+            if (surfaceType == "Plane")
+            {
+                try
+                {
+                    double[] fn = face.Normal as double[];
+                    if (fn != null && fn.Length >= 3)
+                    {
+                        outNormal = new double[] { fn[0], fn[1], fn[2] };
+                        Normalize3D(outNormal);
+                    }
+                }
+                catch { }
+            }
+            if (outNormal == null)
+            {
+                outNormal = EvaluateFaceNormalAtPoint(face, centerM) ?? new double[] { 0.0, 0.0, 0.0 };
+            }
+
+            centerMm = new double[] { MetersToMm(centerM[0]), MetersToMm(centerM[1]), MetersToMm(centerM[2]) };
+            outNormal = new double[] { Math.Round(outNormal[0], 4), Math.Round(outNormal[1], 4), Math.Round(outNormal[2], 4) };
+        }
+
+        // 7b6. B-Rep CFD Mesh-Readiness Auditor (edges, faces, dihedral angles, Check3, open surfaces)
+        public Dictionary<string, object> InspectCfdGeometry(
+            double minEdgeThresholdMm = 5.0,
+            double minFaceAreaThresholdMm2 = 25.0,
+            double acuteAngleThresholdDeg = 45.0,
+            bool forceRebuild = false,
+            bool includeCheck3 = true,
+            bool includeDihedralAngles = true,
+            int maxItems = 200,
+            bool includePlanarAndSplitFaces = false)
+        {
+            Stopwatch totalSw = Stopwatch.StartNew();
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+
+            if (forceRebuild)
+            {
+                doc.ForceRebuild3(true);
+            }
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] solidBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] sheetBodies = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int solidBodyCount = solidBodies != null ? solidBodies.Length : 0;
+            int surfaceBodyCount = sheetBodies != null ? sheetBodies.Length : 0;
+
+            var allBodies = new List<IBody2>();
+            if (solidBodies != null)
+            {
+                foreach (object bObj in solidBodies)
+                {
+                    IBody2 b = bObj as IBody2;
+                    if (b != null) allBodies.Add(b);
+                }
+            }
+            if (sheetBodies != null)
+            {
+                foreach (object bObj in sheetBodies)
+                {
+                    IBody2 b = bObj as IBody2;
+                    if (b != null) allBodies.Add(b);
+                }
+            }
+
+            int totalFaults = 0;
+            int invalidFaceCount = 0;
+            int invalidEdgeCount = 0;
+            int otherFaultCount = 0;
+            int openBoundaryEdgeCount = 0;
+            var faultDetails = new List<Dictionary<string, object>>();
+
+            double globalMinEdgeMm = double.MaxValue;
+            double globalMinFaceAreaMm2 = double.MaxValue;
+            double globalMinDihedralDeg = 180.0;
+            int edgesBelow1 = 0, edgesBelow2 = 0, edgesBelowThresh = 0;
+            int facesBelow50 = 0, facesBelowThresh = 0, acuteEdges = 0, sharpEdges = 0;
+            int totalFaceCount = 0, totalEdgeCount = 0;
+
+            double totalVolumeM3 = 0.0;
+            double totalSurfaceAreaM2 = 0.0;
+            double gMinX = double.MaxValue, gMinY = double.MaxValue, gMinZ = double.MaxValue;
+            double gMaxX = double.MinValue, gMaxY = double.MinValue, gMaxZ = double.MinValue;
+            bool hasBounds = false;
+            var bodySummaries = new List<Dictionary<string, object>>();
+
+            var allEdgeRecords = new List<Dictionary<string, object>>();
+            var shortList = new List<Dictionary<string, object>>();
+            var smallFaceList = new List<Dictionary<string, object>>();
+            var acuteList = new List<Dictionary<string, object>>();
+            var planarAndSplitFaces = new List<Dictionary<string, object>>();
+            var surfCounts = new Dictionary<string, int>();
+            var edgeLengthByPtr = new Dictionary<long, double>();
+            var faceNormCache = new Dictionary<long, FaceNormCache>();
+
+            long check3Ms = 0, edgesMs = 0, facesMs = 0;
+
+            for (int bi = 0; bi < allBodies.Count; bi++)
+            {
+                ThrowIfCancelled();
+                IBody2 body = allBodies[bi];
+                bool isSheet = bi >= solidBodyCount;
+
+                int bFaceCount = 0;
+                int bEdgeCount = 0;
+                try { bFaceCount = body.GetFaceCount(); } catch { }
+                try { bEdgeCount = body.GetEdgeCount(); } catch { }
+                totalFaceCount += bFaceCount;
+                totalEdgeCount += bEdgeCount;
+
+                var bSummary = new Dictionary<string, object>
+                {
+                    { "name", body.Name },
+                    { "body_type", isSheet ? "SurfaceBody" : "SolidBody" },
+                    { "face_count", bFaceCount },
+                    { "edge_count", bEdgeCount }
+                };
+
+                try
+                {
+                    double[] mp = body.GetMassProperties(0.0) as double[];
+                    if (mp != null && mp.Length >= 5)
+                    {
+                        double volM3 = isSheet ? 0.0 : mp[3];
+                        double areaM2 = mp[4];
+                        totalVolumeM3 += volM3;
+                        totalSurfaceAreaM2 += areaM2;
+                        bSummary["volume_mm3"] = Math.Round(volM3 * 1e9, 2);
+                        bSummary["surface_area_mm2"] = Math.Round(areaM2 * 1e6, 2);
+                        bSummary["center_mm"] = new double[] { MetersToMm(mp[0]), MetersToMm(mp[1]), MetersToMm(mp[2]) };
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    double[] box = body.GetBodyBox() as double[];
+                    if (box != null && box.Length >= 6)
+                    {
+                        double[] bMinMm = new double[] { MetersToMm(box[0]), MetersToMm(box[1]), MetersToMm(box[2]) };
+                        double[] bMaxMm = new double[] { MetersToMm(box[3]), MetersToMm(box[4]), MetersToMm(box[5]) };
+                        bSummary["min_point_mm"] = bMinMm;
+                        bSummary["max_point_mm"] = bMaxMm;
+                        bSummary["size_x_mm"] = MetersToMm(box[3] - box[0]);
+                        bSummary["size_y_mm"] = MetersToMm(box[4] - box[1]);
+                        bSummary["size_z_mm"] = MetersToMm(box[5] - box[2]);
+
+                        if (box[0] < gMinX) gMinX = box[0];
+                        if (box[1] < gMinY) gMinY = box[1];
+                        if (box[2] < gMinZ) gMinZ = box[2];
+                        if (box[3] > gMaxX) gMaxX = box[3];
+                        if (box[4] > gMaxY) gMaxY = box[4];
+                        if (box[5] > gMaxZ) gMaxZ = box[5];
+                        hasBounds = true;
+                    }
+                }
+                catch { }
+
+                bodySummaries.Add(bSummary);
+
+                if (includeCheck3)
+                {
+                    Stopwatch cSw = Stopwatch.StartNew();
+                    try
+                    {
+                        IFaultEntity fe = body.Check3;
+                        if (fe != null)
+                        {
+                            int cnt = fe.Count;
+                            totalFaults += cnt;
+                            for (int fi = 0; fi < cnt; fi++)
+                            {
+                                int errCode = 0;
+                                string errName = "Unknown";
+                                string entType = "Unknown";
+                                try
+                                {
+                                    errCode = fe.get_ErrorCode(fi);
+                                    errName = ((swFaultEntityErrorCode_e)errCode).ToString();
+                                }
+                                catch { }
+
+                                object entObj = null;
+                                try { entObj = fe.get_Entity2(fi); } catch { }
+                                if (entObj is IFace2 || errName.IndexOf("Face", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    invalidFaceCount++;
+                                    entType = "Face";
+                                }
+                                else if (entObj is IEdge || errName.IndexOf("Edge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    invalidEdgeCount++;
+                                    entType = "Edge";
+                                }
+                                else
+                                {
+                                    otherFaultCount++;
+                                    if (entObj is IBody2) entType = "Body";
+                                    else if (entObj is IVertex) entType = "Vertex";
+                                }
+
+                                if (faultDetails.Count < 100)
+                                {
+                                    faultDetails.Add(new Dictionary<string, object>
+                                    {
+                                        { "body_index", bi },
+                                        { "entity_type", entType },
+                                        { "error_code", errCode },
+                                        { "error_name", errName }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    cSw.Stop();
+                    check3Ms += cSw.ElapsedMilliseconds;
+                }
+
+                Stopwatch eSw = Stopwatch.StartNew();
+                object[] edges = body.GetEdges() as object[];
+                if (edges != null)
+                {
+                    foreach (object eObj in edges)
+                    {
+                        IEdge edge = eObj as IEdge;
+                        if (edge == null) continue;
+                        double lenMm;
+                        double[] midM;
+                        ComputeEdgeLengthAndMidpointMm(edge, out lenMm, out midM);
+
+                        long eKey = GetComObjectKey(edge);
+                        if (eKey != 0) edgeLengthByPtr[eKey] = lenMm;
+
+                        double[] midMm = midM != null
+                            ? new double[] { MetersToMm(midM[0]), MetersToMm(midM[1]), MetersToMm(midM[2]) }
+                            : new double[] { 0, 0, 0 };
+
+                        if (lenMm > 0 && lenMm < globalMinEdgeMm) globalMinEdgeMm = lenMm;
+                        if (lenMm < 1.0) edgesBelow1++;
+                        if (lenMm < 2.0) edgesBelow2++;
+
+                        var eRec = new Dictionary<string, object>
+                        {
+                            { "length_mm", Math.Round(lenMm, 4) },
+                            { "midpoint_mm", midMm }
+                        };
+                        allEdgeRecords.Add(eRec);
+
+                        if (lenMm < minEdgeThresholdMm)
+                        {
+                            edgesBelowThresh++;
+                            shortList.Add(eRec);
+                        }
+
+                        int adjCount = 0;
+                        if (includeDihedralAngles)
+                        {
+                            double angDeg = ComputeEdgeInteriorAngleDegFast(edge, midM, faceNormCache, out adjCount);
+                            if (adjCount < 2) openBoundaryEdgeCount++;
+                            if (angDeg >= 0.0)
+                            {
+                                if (angDeg < 175.0) sharpEdges++;
+                                if (angDeg < globalMinDihedralDeg) globalMinDihedralDeg = angDeg;
+                                if (angDeg < acuteAngleThresholdDeg)
+                                {
+                                    acuteEdges++;
+                                    acuteList.Add(new Dictionary<string, object>
+                                    {
+                                        { "interior_angle_deg", Math.Round(angDeg, 2) },
+                                        { "length_mm", Math.Round(lenMm, 3) },
+                                        { "midpoint_mm", midMm }
+                                    });
+                                }
+                            }
+                        }
+                        else
+                        {
+                            try
+                            {
+                                object[] adjFaces = edge.GetTwoAdjacentFaces2() as object[];
+                                if (adjFaces != null)
+                                {
+                                    if (adjFaces.Length > 0 && adjFaces[0] as IFace2 != null) adjCount++;
+                                    if (adjFaces.Length > 1 && adjFaces[1] as IFace2 != null) adjCount++;
+                                }
+                            }
+                            catch { }
+                            if (adjCount < 2) openBoundaryEdgeCount++;
+                        }
+                    }
+                }
+                eSw.Stop();
+                edgesMs += eSw.ElapsedMilliseconds;
+
+                Stopwatch fSw = Stopwatch.StartNew();
+                object[] faces = body.GetFaces() as object[];
+                if (faces != null)
+                {
+                    for (int fi = 0; fi < faces.Length; fi++)
+                    {
+                        IFace2 face = faces[fi] as IFace2;
+                        if (face == null) continue;
+                        double areaMm2 = face.GetArea() * 1e6;
+                        if (areaMm2 < globalMinFaceAreaMm2) globalMinFaceAreaMm2 = areaMm2;
+                        if (areaMm2 < 50.0) facesBelow50++;
+
+                        string st = "Other";
+                        ISurface surf = null;
+                        try
+                        {
+                            surf = face.GetSurface() as ISurface;
+                            if (surf != null)
+                            {
+                                if (surf.IsPlane()) st = "Plane";
+                                else if (surf.IsCylinder()) st = "Cylinder";
+                                else if (surf.IsTorus()) st = "Torus";
+                                else if (surf.IsCone()) st = "Cone";
+                                else if (surf.IsSphere()) st = "Sphere";
+                                else st = "BSplineSurface";
+                            }
+                        }
+                        catch { }
+                        if (!surfCounts.ContainsKey(st)) surfCounts[st] = 0;
+                        surfCounts[st]++;
+
+                        string featName = "";
+                        try
+                        {
+                            IFeature ff = face.GetFeature() as IFeature;
+                            if (ff != null) featName = ff.Name ?? "";
+                        }
+                        catch { }
+
+                        bool isSmall = areaMm2 < minFaceAreaThresholdMm2;
+                        bool isSplitOrPlanar = includePlanarAndSplitFaces &&
+                            (st == "Plane" || featName.IndexOf("Split", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                        if (isSmall || isSplitOrPlanar)
+                        {
+                            double[] fbox = null;
+                            try { fbox = face.GetBox() as double[]; } catch { }
+                            double[] bMinMm = (fbox != null && fbox.Length >= 6)
+                                ? new double[] { MetersToMm(fbox[0]), MetersToMm(fbox[1]), MetersToMm(fbox[2]) }
+                                : new double[] { 0.0, 0.0, 0.0 };
+                            double[] bMaxMm = (fbox != null && fbox.Length >= 6)
+                                ? new double[] { MetersToMm(fbox[3]), MetersToMm(fbox[4]), MetersToMm(fbox[5]) }
+                                : new double[] { 0.0, 0.0, 0.0 };
+
+                            double[] centerMm;
+                            double[] outNormal;
+                            ComputeFastFaceCenterAndNormal(face, surf, st, bMinMm, bMaxMm, out centerMm, out outNormal);
+
+                            int faceId = 0;
+                            try { faceId = face.GetFaceId(); } catch { }
+
+                            if (isSmall)
+                            {
+                                facesBelowThresh++;
+                                smallFaceList.Add(new Dictionary<string, object>
+                                {
+                                    { "index", fi },
+                                    { "face_id", faceId },
+                                    { "area_mm2", Math.Round(areaMm2, 4) },
+                                    { "surface_type", st },
+                                    { "feature_name", featName },
+                                    { "center_mm", centerMm }
+                                });
+                            }
+
+                            if (isSplitOrPlanar)
+                            {
+                                double minFaceEdgeMm = double.MaxValue;
+                                try
+                                {
+                                    object[] fEdges = face.GetEdges() as object[];
+                                    if (fEdges != null)
+                                    {
+                                        foreach (object feObj in fEdges)
+                                        {
+                                            IEdge fEdge = feObj as IEdge;
+                                            if (fEdge == null) continue;
+                                            long ek = GetComObjectKey(fEdge);
+                                            double elen;
+                                            if (ek != 0 && edgeLengthByPtr.TryGetValue(ek, out elen))
+                                            {
+                                                if (elen < minFaceEdgeMm) minFaceEdgeMm = elen;
+                                            }
+                                            else
+                                            {
+                                                double[] dummyMid;
+                                                ComputeEdgeLengthAndMidpointMm(fEdge, out elen, out dummyMid);
+                                                if (elen < minFaceEdgeMm) minFaceEdgeMm = elen;
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+
+                                var pRec = new Dictionary<string, object>
+                                {
+                                    { "index", fi },
+                                    { "face_id", faceId },
+                                    { "surface_type", st },
+                                    { "feature_name", featName },
+                                    { "area_mm2", Math.Round(areaMm2, 3) },
+                                    { "center_mm", centerMm },
+                                    { "normal", outNormal },
+                                    { "min_edge_length_mm", minFaceEdgeMm < 1e12 ? Math.Round(minFaceEdgeMm, 4) : 0.0 },
+                                    { "bbox_min_mm", bMinMm },
+                                    { "bbox_max_mm", bMaxMm }
+                                };
+                                if (allBodies.Count > 1) pRec["body_index"] = bi;
+                                planarAndSplitFaces.Add(pRec);
+                            }
+                        }
+                    }
+                }
+                fSw.Stop();
+                facesMs += fSw.ElapsedMilliseconds;
+            }
+
+            allEdgeRecords.Sort((a, b) => Convert.ToDouble(a["length_mm"]).CompareTo(Convert.ToDouble(b["length_mm"])));
+            shortList.Sort((a, b) => Convert.ToDouble(a["length_mm"]).CompareTo(Convert.ToDouble(b["length_mm"])));
+            smallFaceList.Sort((a, b) => Convert.ToDouble(a["area_mm2"]).CompareTo(Convert.ToDouble(b["area_mm2"])));
+            acuteList.Sort((a, b) => Convert.ToDouble(a["interior_angle_deg"]).CompareTo(Convert.ToDouble(b["interior_angle_deg"])));
+
+            int shortLimit = maxItems > 0 ? Math.Min(maxItems, shortList.Count) : shortList.Count;
+            int smallLimit = maxItems > 0 ? Math.Min(maxItems, smallFaceList.Count) : smallFaceList.Count;
+            int acuteLimit = maxItems > 0 ? Math.Min(maxItems, acuteList.Count) : acuteList.Count;
+
+            var geoSummary = new Dictionary<string, object>
+            {
+                { "solid_body_count", solidBodyCount },
+                { "surface_body_count", surfaceBodyCount },
+                { "bodies", bodySummaries },
+                { "volume_mm3", Math.Round(totalVolumeM3 * 1e9, 2) },
+                { "volume_m3", Math.Round(totalVolumeM3, 6) },
+                { "surface_area_mm2", Math.Round(totalSurfaceAreaM2 * 1e6, 2) },
+                { "surface_area_m2", Math.Round(totalSurfaceAreaM2, 6) }
+            };
+            if (hasBounds)
+            {
+                geoSummary["min_point_mm"] = new double[] { MetersToMm(gMinX), MetersToMm(gMinY), MetersToMm(gMinZ) };
+                geoSummary["max_point_mm"] = new double[] { MetersToMm(gMaxX), MetersToMm(gMaxY), MetersToMm(gMaxZ) };
+                geoSummary["exact_size_x_mm"] = MetersToMm(gMaxX - gMinX);
+                geoSummary["exact_size_y_mm"] = MetersToMm(gMaxY - gMinY);
+                geoSummary["exact_size_z_mm"] = MetersToMm(gMaxZ - gMinZ);
+            }
+
+            totalSw.Stop();
+
+            var res = new Dictionary<string, object>
+            {
+                { "success", true },
+                { "solid_body_count", solidBodyCount },
+                { "surface_body_count", surfaceBodyCount },
+                { "total_face_count", totalFaceCount },
+                { "total_edge_count", totalEdgeCount },
+                { "total_volume_m3", Math.Round(totalVolumeM3, 6) },
+                { "total_surface_area_m2", Math.Round(totalSurfaceAreaM2, 6) },
+                { "bbox_min_mm", hasBounds ? new double[] { MetersToMm(gMinX), MetersToMm(gMinY), MetersToMm(gMinZ) } : new double[] { 0, 0, 0 } },
+                { "bbox_max_mm", hasBounds ? new double[] { MetersToMm(gMaxX), MetersToMm(gMaxY), MetersToMm(gMaxZ) } : new double[] { 0, 0, 0 } },
+                { "check3_executed", includeCheck3 },
+                { "check3_fault_count", totalFaults },
+                { "invalid_face_count", invalidFaceCount },
+                { "invalid_edge_count", invalidEdgeCount },
+                { "other_fault_count", otherFaultCount },
+                { "open_boundary_edge_count", openBoundaryEdgeCount },
+                { "open_surface_count", surfaceBodyCount },
+                { "fault_details", faultDetails },
+                { "min_edge_length_mm", globalMinEdgeMm < 1e12 ? Math.Round(globalMinEdgeMm, 4) : 0.0 },
+                { "edges_below_1mm", edgesBelow1 },
+                { "edges_below_2mm", edgesBelow2 },
+                { "edges_below_threshold", edgesBelowThresh },
+                { "shortest_10_edges", allEdgeRecords.GetRange(0, Math.Min(10, allEdgeRecords.Count)) },
+                { "min_face_area_mm2", globalMinFaceAreaMm2 < 1e12 ? Math.Round(globalMinFaceAreaMm2, 4) : 0.0 },
+                { "faces_below_50mm2", facesBelow50 },
+                { "faces_below_threshold", facesBelowThresh },
+                { "min_dihedral_angle_deg", Math.Round(globalMinDihedralDeg, 2) },
+                { "sharp_edges_count", sharpEdges },
+                { "acute_edges_below_threshold", acuteEdges },
+                { "surface_types", surfCounts },
+                { "worst_short_edges", shortList.GetRange(0, shortLimit) },
+                { "worst_small_faces", smallFaceList.GetRange(0, smallLimit) },
+                { "worst_acute_edges", acuteList.GetRange(0, acuteLimit) },
+                { "geometry_summary", geoSummary },
+                {
+                    "timing_ms", new Dictionary<string, object>
+                    {
+                        { "check3_ms", check3Ms },
+                        { "edges_ms", edgesMs },
+                        { "faces_ms", facesMs },
+                        { "total_ms", totalSw.ElapsedMilliseconds }
+                    }
+                }
+            };
+            if (includePlanarAndSplitFaces)
+            {
+                res["planar_and_split_faces_count"] = planarAndSplitFaces.Count;
+                res["planar_and_split_faces"] = planarAndSplitFaces;
+            }
+            return res;
+        }
+
+        // 7b7. Capture multi-angle PNG screenshots of the active SolidWorks viewport
+        public Dictionary<string, object> CaptureViews(
+            string outputDir,
+            string prefix,
+            List<string> views,
+            int width,
+            int height)
+        {
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null) throw new InvalidOperationException("Aktif SolidWorks belgesi yok.");
+
+            string dir = string.IsNullOrWhiteSpace(outputDir) ? Path.Combine(_workspaceRoot, "logs") : outputDir.Trim();
+            if (!Path.IsPathRooted(dir))
+            {
+                dir = Path.GetFullPath(Path.Combine(_workspaceRoot, dir));
+            }
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string pfx = string.IsNullOrWhiteSpace(prefix) ? "view" : prefix.Trim();
+            int w = width > 100 ? width : 1400;
+            int h = height > 100 ? height : 950;
+            if (views == null || views.Count == 0)
+            {
+                views = new List<string> { "isometric", "right", "top", "front" };
+            }
+
+            var saved = new List<string>();
+            doc.ClearSelection2(true);
+            foreach (string vRaw in views)
+            {
+                string vn = (vRaw ?? "isometric").Trim().ToLowerInvariant();
+                string swViewName = "*Isometric";
+                int swViewEnum = (int)swStandardViews_e.swIsometricView;
+                if (vn == "right") { swViewName = "*Right"; swViewEnum = (int)swStandardViews_e.swRightView; }
+                else if (vn == "left") { swViewName = "*Left"; swViewEnum = (int)swStandardViews_e.swLeftView; }
+                else if (vn == "top") { swViewName = "*Top"; swViewEnum = (int)swStandardViews_e.swTopView; }
+                else if (vn == "front") { swViewName = "*Front"; swViewEnum = (int)swStandardViews_e.swFrontView; }
+                else if (vn == "back") { swViewName = "*Back"; swViewEnum = (int)swStandardViews_e.swBackView; }
+                else if (vn == "bottom") { swViewName = "*Bottom"; swViewEnum = (int)swStandardViews_e.swBottomView; }
+
+                doc.ShowNamedView2(swViewName, swViewEnum);
+                doc.ViewZoomtofit2();
+                doc.GraphicsRedraw2();
+                string bmpPath = Path.Combine(dir, pfx + "_" + vn + ".bmp");
+                string pngPath = Path.Combine(dir, pfx + "_" + vn + ".png");
+                doc.SaveBMP(bmpPath, w, h);
+                if (File.Exists(bmpPath))
+                {
+                    try
+                    {
+                        using (var bmp = new System.Drawing.Bitmap(bmpPath))
+                        {
+                            bmp.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                        File.Delete(bmpPath);
+                        saved.Add(pngPath);
+                    }
+                    catch
+                    {
+                        saved.Add(bmpPath);
+                    }
+                }
+            }
+            doc.ShowNamedView2("*Isometric", (int)swStandardViews_e.swIsometricView);
+            doc.ViewZoomtofit2();
+
+            return new Dictionary<string, object>
+            {
+                { "success", saved.Count > 0 },
+                { "status", saved.Count > 0 ? "Basarili" : "Sorunlu" },
+                { "saved_paths", saved }
+            };
+        }
+
+        // 7b8. Hide all reference planes and visible sketches in the active document for a clean viewport
+        public Dictionary<string, object> HideReferenceGeometry()
+        {
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null) throw new InvalidOperationException("Aktif SolidWorks belgesi yok.");
+
+            int hiddenPlanes = 0;
+            int hiddenSketches = 0;
+            IFeature feat = (IFeature)doc.FirstFeature();
+            while (feat != null)
+            {
+                string fType = feat.GetTypeName2() ?? "";
+                if (string.Equals(fType, "RefPlane", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        doc.ClearSelection2(true);
+                        if (feat.Select2(false, 0))
+                        {
+                            doc.BlankRefGeom();
+                            hiddenPlanes++;
+                        }
+                    }
+                    catch { }
+                }
+                else if (string.Equals(fType, "ProfileFeature", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(fType, "3DProfileFeature", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        doc.ClearSelection2(true);
+                        if (feat.Select2(false, 0))
+                        {
+                            doc.BlankSketch();
+                            hiddenSketches++;
+                        }
+                    }
+                    catch { }
+                }
+                feat = (IFeature)feat.GetNextFeature();
+            }
+            doc.ClearSelection2(true);
+            doc.ShowNamedView2("*Isometric", (int)swStandardViews_e.swIsometricView);
+            doc.ViewZoomtofit2();
+            doc.GraphicsRedraw2();
+
+            return new Dictionary<string, object>
+            {
+                { "success", true },
+                { "status", "Basarili" },
+                { "hidden_planes", hiddenPlanes },
+                { "hidden_sketches", hiddenSketches }
+            };
+        }
+
+        // 7b9. Inspect B-Rep faces (surface type, area, trimmed tessellation bounds, point on face, outward normal, owning feature)
+        public Dictionary<string, object> InspectFaces(
+            double minAreaMm2 = 0.0,
+            string surfaceTypeFilter = null,
+            string featureNameContains = null,
+            double[] normalFilter = null,
+            double minNormalDot = 0.5,
+            double[] bboxMinMm = null,
+            double[] bboxMaxMm = null,
+            bool includeSamples = false,
+            bool includeTess = false)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "InspectFaces called: minArea={0}, surf={1}, feat={2}, samples={3}, tess={4}",
+                minAreaMm2, surfaceTypeFilter ?? "", featureNameContains ?? "", includeSamples, includeTess));
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] solidBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] sheetBodies = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int solidCount = solidBodies != null ? solidBodies.Length : 0;
+            int surfaceCount = sheetBodies != null ? sheetBodies.Length : 0;
+
+            double[] reqNorm = null;
+            if (normalFilter != null && normalFilter.Length >= 3)
+            {
+                double nLen = Math.Sqrt(normalFilter[0] * normalFilter[0] + normalFilter[1] * normalFilter[1] + normalFilter[2] * normalFilter[2]);
+                if (nLen > 1e-9)
+                {
+                    reqNorm = new double[] { normalFilter[0] / nLen, normalFilter[1] / nLen, normalFilter[2] / nLen };
+                }
+            }
+
+            var facesOut = new List<Dictionary<string, object>>();
+            int totalFaces = 0;
+
+            if (solidBodies != null)
+            {
+                for (int bi = 0; bi < solidBodies.Length; bi++)
+                {
+                    ThrowIfCancelled();
+                    IBody2 body = solidBodies[bi] as IBody2;
+                    if (body == null) continue;
+                    object[] rawFaces = body.GetFaces() as object[];
+                    if (rawFaces == null) continue;
+                    totalFaces += rawFaces.Length;
+
+                    for (int fi = 0; fi < rawFaces.Length; fi++)
+                    {
+                        if ((fi & 63) == 0) ThrowIfCancelled();
+                        IFace2 face = rawFaces[fi] as IFace2;
+                        if (face == null) continue;
+                        Dictionary<string, object> fInfo = BuildFaceInspectionDict(face, fi, includeSamples, includeTess || includeSamples);
+                        double area = Convert.ToDouble(fInfo["area_mm2"], CultureInfo.InvariantCulture);
+                        if (area < minAreaMm2) continue;
+
+                        string st = Convert.ToString(fInfo["surface_type"]);
+                        if (!string.IsNullOrWhiteSpace(surfaceTypeFilter) &&
+                            st.IndexOf(surfaceTypeFilter.Trim(), StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+
+                        string featName = Convert.ToString(fInfo["feature_name"]);
+                        if (!string.IsNullOrWhiteSpace(featureNameContains) &&
+                            featName.IndexOf(featureNameContains.Trim(), StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+
+                        if (reqNorm != null)
+                        {
+                            double[] fn = fInfo["normal"] as double[];
+                            if (fn == null || fn.Length < 3) continue;
+                            double dot = fn[0] * reqNorm[0] + fn[1] * reqNorm[1] + fn[2] * reqNorm[2];
+                            if (dot < minNormalDot) continue;
+                        }
+
+                        if (bboxMinMm != null && bboxMinMm.Length >= 3 && bboxMaxMm != null && bboxMaxMm.Length >= 3)
+                        {
+                            double[] tmin = fInfo["tess_min_mm"] as double[];
+                            double[] tmax = fInfo["tess_max_mm"] as double[];
+                            if (tmin != null && tmax != null)
+                            {
+                                if (tmax[0] < bboxMinMm[0] || tmin[0] > bboxMaxMm[0] ||
+                                    tmax[1] < bboxMinMm[1] || tmin[1] > bboxMaxMm[1] ||
+                                    tmax[2] < bboxMinMm[2] || tmin[2] > bboxMaxMm[2])
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if (solidCount > 1) fInfo["body_index"] = bi;
+                        facesOut.Add(fInfo);
+                    }
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "success", true },
+                { "status", "Basarili" },
+                { "solid_body_count", solidCount },
+                { "surface_body_count", surfaceCount },
+                { "total_face_count", totalFaces },
+                { "returned_face_count", facesOut.Count },
+                { "faces", facesOut },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        private static Dictionary<string, object> BuildFaceInspectionDict(
+            IFace2 face,
+            int faceIndex,
+            bool includeSamples,
+            bool includeTess = true)
+        {
+            double areaMm2 = Math.Round(face.GetArea() * 1e6, 3);
+            int faceId = 0;
+            try { faceId = face.GetFaceId(); } catch { }
+            string st = "Other";
+            ISurface surf = null;
+            try
+            {
+                surf = face.GetSurface() as ISurface;
+                if (surf != null)
+                {
+                    if (surf.IsPlane()) st = "Plane";
+                    else if (surf.IsCylinder()) st = "Cylinder";
+                    else if (surf.IsTorus()) st = "Torus";
+                    else if (surf.IsCone()) st = "Cone";
+                    else if (surf.IsSphere()) st = "Sphere";
+                    else st = "BSplineSurface";
+                }
+            }
+            catch { }
+
+            string featName = "";
+            try
+            {
+                IFeature f = face.GetFeature() as IFeature;
+                if (f != null) featName = f.Name ?? "";
+            }
+            catch { }
+
+            double[] fBox = null;
+            try { fBox = face.GetBox() as double[]; } catch { }
+            double[] bboxMinMm = (fBox != null && fBox.Length >= 6)
+                ? new double[] { MetersToMm(fBox[0]), MetersToMm(fBox[1]), MetersToMm(fBox[2]) }
+                : new double[] { 0.0, 0.0, 0.0 };
+            double[] bboxMaxMm = (fBox != null && fBox.Length >= 6)
+                ? new double[] { MetersToMm(fBox[3]), MetersToMm(fBox[4]), MetersToMm(fBox[5]) }
+                : new double[] { 0.0, 0.0, 0.0 };
+
+            if (!includeTess && !includeSamples)
+            {
+                double[] fastCenterMm;
+                double[] fastNormal;
+                ComputeFastFaceCenterAndNormal(face, surf, st, bboxMinMm, bboxMaxMm, out fastCenterMm, out fastNormal);
+                return new Dictionary<string, object>
+                {
+                    { "index", faceIndex },
+                    { "face_id", faceId },
+                    { "surface_type", st },
+                    { "area_mm2", areaMm2 },
+                    { "feature_name", featName },
+                    { "bbox_min_mm", bboxMinMm },
+                    { "bbox_max_mm", bboxMaxMm },
+                    { "tess_min_mm", bboxMinMm },
+                    { "tess_max_mm", bboxMaxMm },
+                    { "center_mm", fastCenterMm },
+                    { "normal", fastNormal }
+                };
+            }
+
+            double tMinX = double.MaxValue, tMinY = double.MaxValue, tMinZ = double.MaxValue;
+            double tMaxX = double.MinValue, tMaxY = double.MinValue, tMaxZ = double.MinValue;
+            double bestTriCx = 0.0, bestTriCy = 0.0, bestTriCz = 0.0;
+            double[] bestTriNorm = null;
+            double maxTriArea = -1.0;
+            var samplePts = new List<double[]>();
+
+            try
+            {
+                float[] tris = face.GetTessTriangles(true) as float[];
+                float[] norms = face.GetTessNorms() as float[];
+                if (tris != null && tris.Length >= 9)
+                {
+                    int triCount = tris.Length / 9;
+                    var uniqVerts = new List<double[]>();
+                    for (int t = 0; t < triCount; t++)
+                    {
+                        int b = t * 9;
+                        double x0 = tris[b], y0 = tris[b + 1], z0 = tris[b + 2];
+                        double x1 = tris[b + 3], y1 = tris[b + 4], z1 = tris[b + 5];
+                        double x2 = tris[b + 6], y2 = tris[b + 7], z2 = tris[b + 8];
+
+                        double[] xs = new double[] { x0, x1, x2 };
+                        double[] ys = new double[] { y0, y1, y2 };
+                        double[] zs = new double[] { z0, z1, z2 };
+                        for (int k = 0; k < 3; k++)
+                        {
+                            if (xs[k] < tMinX) tMinX = xs[k];
+                            if (ys[k] < tMinY) tMinY = ys[k];
+                            if (zs[k] < tMinZ) tMinZ = zs[k];
+                            if (xs[k] > tMaxX) tMaxX = xs[k];
+                            if (ys[k] > tMaxY) tMaxY = ys[k];
+                            if (zs[k] > tMaxZ) tMaxZ = zs[k];
+                        }
+
+                        if (includeSamples)
+                        {
+                            uniqVerts.Add(new double[] { x0, y0, z0 });
+                            uniqVerts.Add(new double[] { x1, y1, z1 });
+                            uniqVerts.Add(new double[] { x2, y2, z2 });
+                        }
+
+                        double ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+                        double vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+                        double cx = uy * vz - uz * vy;
+                        double cy = uz * vx - ux * vz;
+                        double cz = ux * vy - uy * vx;
+                        double triArea = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+                        if (triArea > maxTriArea)
+                        {
+                            maxTriArea = triArea;
+                            bestTriCx = (x0 + x1 + x2) / 3.0;
+                            bestTriCy = (y0 + y1 + y2) / 3.0;
+                            bestTriCz = (z0 + z1 + z2) / 3.0;
+                            if (norms != null && norms.Length >= b + 9)
+                            {
+                                double nx = (norms[b] + norms[b + 3] + norms[b + 6]) / 3.0;
+                                double ny = (norms[b + 1] + norms[b + 4] + norms[b + 7]) / 3.0;
+                                double nz = (norms[b + 2] + norms[b + 5] + norms[b + 8]) / 3.0;
+                                double nLen = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                                if (nLen > 1e-9)
+                                {
+                                    bestTriNorm = new double[] { nx / nLen, ny / nLen, nz / nLen };
+                                }
+                            }
+                            if (bestTriNorm == null && triArea > 1e-12)
+                            {
+                                bestTriNorm = new double[] { cx / triArea, cy / triArea, cz / triArea };
+                            }
+                        }
+                    }
+
+                    if (includeSamples && uniqVerts.Count > 0)
+                    {
+                        int step = Math.Max(1, uniqVerts.Count / 24);
+                        for (int idx = 0; idx < uniqVerts.Count && samplePts.Count < 24; idx += step)
+                        {
+                            double[] pt = uniqVerts[idx];
+                            samplePts.Add(new double[] { MetersToMm(pt[0]), MetersToMm(pt[1]), MetersToMm(pt[2]) });
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            double[] centerM = maxTriArea > 0.0
+                ? new double[] { bestTriCx, bestTriCy, bestTriCz }
+                : new double[] { MmToMeters(0.5 * (bboxMinMm[0] + bboxMaxMm[0])), MmToMeters(0.5 * (bboxMinMm[1] + bboxMaxMm[1])), MmToMeters(0.5 * (bboxMinMm[2] + bboxMaxMm[2])) };
+
+            try
+            {
+                double[] cp = face.GetClosestPointOn(centerM[0], centerM[1], centerM[2]) as double[];
+                if (cp != null && cp.Length >= 3)
+                {
+                    centerM = new double[] { cp[0], cp[1], cp[2] };
+                }
+            }
+            catch { }
+
+            double[] outNormal = null;
+            if (surf != null && surf.IsPlane())
+            {
+                try
+                {
+                    double[] fn = face.Normal as double[];
+                    if (fn != null && fn.Length >= 3)
+                    {
+                        outNormal = new double[] { fn[0], fn[1], fn[2] };
+                        Normalize3D(outNormal);
+                    }
+                }
+                catch { }
+            }
+            if (outNormal == null && bestTriNorm != null)
+            {
+                outNormal = bestTriNorm;
+            }
+            if (outNormal == null)
+            {
+                outNormal = EvaluateFaceNormalAtPoint(face, centerM) ?? new double[] { 0.0, 0.0, 0.0 };
+            }
+
+            double[] tessMinMm = (tMaxX >= tMinX)
+                ? new double[] { MetersToMm(tMinX), MetersToMm(tMinY), MetersToMm(tMinZ) }
+                : bboxMinMm;
+            double[] tessMaxMm = (tMaxX >= tMinX)
+                ? new double[] { MetersToMm(tMaxX), MetersToMm(tMaxY), MetersToMm(tMaxZ) }
+                : bboxMaxMm;
+
+            var d = new Dictionary<string, object>
+            {
+                { "index", faceIndex },
+                { "face_id", faceId },
+                { "surface_type", st },
+                { "area_mm2", areaMm2 },
+                { "feature_name", featName },
+                { "bbox_min_mm", bboxMinMm },
+                { "bbox_max_mm", bboxMaxMm },
+                { "tess_min_mm", tessMinMm },
+                { "tess_max_mm", tessMaxMm },
+                { "center_mm", new double[] { MetersToMm(centerM[0]), MetersToMm(centerM[1]), MetersToMm(centerM[2]) } },
+                { "normal", new double[] { Math.Round(outNormal[0], 4), Math.Round(outNormal[1], 4), Math.Round(outNormal[2], 4) } }
+            };
+            if (includeSamples && samplePts.Count > 0)
+            {
+                d["samples_mm"] = samplePts;
+            }
+            return d;
+        }
+
+        // 7b10. Split Line Projection (Insert > Curve > Split Line > Projection) on specific target faces
+        public Dictionary<string, object> SplitLineProject(
+            string sketchName,
+            List<double[]> facePointsMm,
+            List<int> faceIndices,
+            bool singleDirection = true,
+            bool? flipDirection = null,
+            string featureName = null,
+            double maxFaceDistMm = 15.0)
+        {
+            if (string.IsNullOrWhiteSpace(sketchName))
+            {
+                throw new ArgumentException("sketch_name belirtilmelidir.");
+            }
+            if ((facePointsMm == null || facePointsMm.Count == 0) && (faceIndices == null || faceIndices.Count == 0))
+            {
+                throw new ArgumentException("face_points_mm veya face_indices belirtilmelidir.");
+            }
+
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            IFeature sketchFeat = FindFeatureByName(doc, sketchName.Trim());
+            if (sketchFeat == null)
+            {
+                throw new InvalidOperationException("Eskiz bulunamadi (veya zaten tuketilmis): " + sketchName);
+            }
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] bodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (bodies == null || bodies.Length == 0)
+            {
+                throw new InvalidOperationException("Aktif parcada kati govde yok.");
+            }
+            IBody2 body = bodies[0] as IBody2;
+            object[] rawFaces = body.GetFaces() as object[];
+            if (rawFaces == null || rawFaces.Length == 0)
+            {
+                throw new InvalidOperationException("Govdede B-Rep yuzeyi bulunamadi.");
+            }
+
+            var targetFaces = new List<IFace2>();
+            var targetFaceDetails = new List<Dictionary<string, object>>();
+
+            if (faceIndices != null)
+            {
+                foreach (int idx in faceIndices)
+                {
+                    if (idx < 0 || idx >= rawFaces.Length)
+                    {
+                        throw new ArgumentException("Gecersiz face_index: " + idx);
+                    }
+                    IFace2 f = rawFaces[idx] as IFace2;
+                    if (f != null && !ContainsFaceRef(targetFaces, f))
+                    {
+                        targetFaces.Add(f);
+                        targetFaceDetails.Add(BuildFaceInspectionDict(f, idx, false));
+                    }
+                }
+            }
+
+            if (facePointsMm != null)
+            {
+                foreach (double[] ptMm in facePointsMm)
+                {
+                    if (ptMm == null || ptMm.Length < 3) continue;
+                    double tx = MmToMeters(ptMm[0]);
+                    double ty = MmToMeters(ptMm[1]);
+                    double tz = MmToMeters(ptMm[2]);
+
+                    IFace2 bestFace = null;
+                    int bestIdx = -1;
+                    double bestDistM = double.MaxValue;
+
+                    for (int i = 0; i < rawFaces.Length; i++)
+                    {
+                        IFace2 f = rawFaces[i] as IFace2;
+                        if (f == null) continue;
+                        try
+                        {
+                            double[] cp = f.GetClosestPointOn(tx, ty, tz) as double[];
+                            if (cp != null && cp.Length >= 3)
+                            {
+                                double d = Math.Sqrt(Math.Pow(cp[0] - tx, 2) + Math.Pow(cp[1] - ty, 2) + Math.Pow(cp[2] - tz, 2));
+                                if (d < bestDistM)
+                                {
+                                    bestDistM = d;
+                                    bestFace = f;
+                                    bestIdx = i;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
+                    double bestDistMm = MetersToMm(bestDistM);
+                    if (bestFace == null || bestDistMm > maxFaceDistMm)
+                    {
+                        throw new InvalidOperationException(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Nokta [{0:F2}, {1:F2}, {2:F2}] mm yakininda ({3:F1} mm icinde) yuzey bulunamadi (en yakin={4:F2} mm).",
+                            ptMm[0], ptMm[1], ptMm[2], maxFaceDistMm, bestDistMm));
+                    }
+
+                    if (!ContainsFaceRef(targetFaces, bestFace))
+                    {
+                        targetFaces.Add(bestFace);
+                        var det = BuildFaceInspectionDict(bestFace, bestIdx, false);
+                        det["match_dist_mm"] = bestDistMm;
+                        targetFaceDetails.Add(det);
+                    }
+                }
+            }
+
+            if (targetFaces.Count == 0)
+            {
+                throw new InvalidOperationException("Split Line icin hicbir hedef yuzey secilemedi.");
+            }
+
+            int faceCountBefore = body.GetFaceCount();
+
+            // Determine initial FlipDir from sketch plane normal vs vector to target face center
+            bool initialFlip = false;
+            if (flipDirection.HasValue)
+            {
+                initialFlip = flipDirection.Value;
+            }
+            else
+            {
+                try
+                {
+                    ISketch sk = sketchFeat.GetSpecificFeature2() as ISketch;
+                    IMathUtility mathUtil = app.GetMathUtility() as IMathUtility;
+                    IMathTransform skToModel = sk != null && sk.ModelToSketchTransform != null ? sk.ModelToSketchTransform.Inverse() as IMathTransform : null;
+                    if (skToModel != null && mathUtil != null)
+                    {
+                        double[] skOrigM = TransformPoint(mathUtil, skToModel, new double[] { 0.0, 0.0, 0.0 });
+                        double[] skNorm = TransformUnitVector(mathUtil, skToModel, new double[] { 0.0, 0.0, 1.0 });
+                        double[] fcMm = targetFaceDetails[0]["center_mm"] as double[];
+                        double dx = MmToMeters(fcMm[0]) - skOrigM[0];
+                        double dy = MmToMeters(fcMm[1]) - skOrigM[1];
+                        double dz = MmToMeters(fcMm[2]) - skOrigM[2];
+                        double dot = skNorm[0] * dx + skNorm[1] * dy + skNorm[2] * dz;
+                        // SolidWorks InsertSplitLineProject: FlipDir=true projects along sketch normal, false opposite
+                        initialFlip = dot >= 0.0;
+                    }
+                }
+                catch { }
+            }
+
+            bool[] flipAttempts = (!flipDirection.HasValue && singleDirection)
+                ? new bool[] { initialFlip, !initialFlip }
+                : new bool[] { initialFlip };
+
+            IFeature createdSplitFeat = null;
+            bool usedFlip = initialFlip;
+            int faceCountAfter = faceCountBefore;
+            int errCode = -1;
+            bool isWarn = false;
+
+            foreach (bool tryFlip in flipAttempts)
+            {
+                var beforeFeatSet = new HashSet<IFeature>();
+                IFeature fWalk = (IFeature)doc.FirstFeature();
+                while (fWalk != null)
+                {
+                    beforeFeatSet.Add(fWalk);
+                    fWalk = (IFeature)fWalk.GetNextFeature();
+                }
+
+                doc.ClearSelection2(true);
+                ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                SelectData sdFace = selMgr.CreateSelectData();
+                if (sdFace != null) sdFace.Mark = 1;
+
+                for (int i = 0; i < targetFaces.Count; i++)
+                {
+                    ((IEntity)targetFaces[i]).Select4(i > 0, sdFace);
+                }
+                int selectedFaceCount = selMgr.GetSelectedObjectCount2(1);
+                if (selectedFaceCount != targetFaces.Count)
+                {
+                    doc.ClearSelection2(true);
+                    throw new InvalidOperationException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Hedef yuzeylerin tamami secilemedi ({0}/{1}).",
+                        selectedFaceCount, targetFaces.Count));
+                }
+
+                bool skSel = doc.Extension.SelectByID2(sketchFeat.Name, "SKETCH", 0.0, 0.0, 0.0, true, 4, null, 0);
+                if (!skSel || selMgr.GetSelectedObjectCount2(4) == 0)
+                {
+                    skSel = sketchFeat.Select2(true, 4);
+                }
+                if (!skSel)
+                {
+                    doc.ClearSelection2(true);
+                    throw new InvalidOperationException("Eskiz Mark=4 ile secilemedi: " + sketchFeat.Name);
+                }
+
+                doc.InsertSplitLineProject(singleDirection, tryFlip);
+                doc.ClearSelection2(true);
+                doc.ForceRebuild3(false);
+
+                IFeature newFeat = null;
+                IFeature fAfter = (IFeature)doc.FirstFeature();
+                while (fAfter != null)
+                {
+                    if (!beforeFeatSet.Contains(fAfter))
+                    {
+                        newFeat = fAfter;
+                    }
+                    fAfter = (IFeature)fAfter.GetNextFeature();
+                }
+
+                // Re-query solid body after rebuild
+                object[] bodiesAfter = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+                IBody2 bodyAfter = (bodiesAfter != null && bodiesAfter.Length > 0) ? bodiesAfter[0] as IBody2 : body;
+                faceCountAfter = bodyAfter != null ? bodyAfter.GetFaceCount() : faceCountBefore;
+
+                errCode = -1;
+                isWarn = false;
+                if (newFeat != null)
+                {
+                    try { errCode = newFeat.GetErrorCode2(out isWarn); } catch { }
+                }
+
+                if (newFeat != null && errCode == 0 && faceCountAfter > faceCountBefore)
+                {
+                    createdSplitFeat = newFeat;
+                    usedFlip = tryFlip;
+                    break;
+                }
+
+                // Clean up unsuccessful split attempt while preserving sketch
+                if (newFeat != null)
+                {
+                    try
+                    {
+                        doc.ClearSelection2(true);
+                        if (newFeat.Select2(false, 0))
+                        {
+                            doc.Extension.DeleteSelection2(0);
+                        }
+                        doc.ClearSelection2(true);
+                        doc.ForceRebuild3(false);
+                        sketchFeat = FindFeatureByName(doc, sketchName.Trim());
+                        if (sketchFeat == null)
+                        {
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (createdSplitFeat == null)
+            {
+                throw new InvalidOperationException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Split Line Projection '{0}' basarisiz oldu (yuzey sayisi degismedi: {1} -> {2}, err={3}).",
+                    sketchName, faceCountBefore, faceCountAfter, errCode));
+            }
+
+            if (!string.IsNullOrWhiteSpace(featureName))
+            {
+                try { createdSplitFeat.Name = featureName.Trim(); } catch { }
+            }
+
+            object[] sheetBodiesAfter = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int surfaceCountAfter = sheetBodiesAfter != null ? sheetBodiesAfter.Length : 0;
+
+            var newSplitFaces = new List<Dictionary<string, object>>();
+            object[] finalBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (finalBodies != null && finalBodies.Length > 0)
+            {
+                IBody2 bFinal = finalBodies[0] as IBody2;
+                object[] facesFinal = bFinal != null ? bFinal.GetFaces() as object[] : null;
+                if (facesFinal != null)
+                {
+                    for (int i = 0; i < facesFinal.Length; i++)
+                    {
+                        IFace2 f = facesFinal[i] as IFace2;
+                        if (f == null) continue;
+                        IFeature ff = null;
+                        try { ff = f.GetFeature() as IFeature; } catch { }
+                        if (ff != null && object.ReferenceEquals(ff, createdSplitFeat))
+                        {
+                            newSplitFaces.Add(BuildFaceInspectionDict(f, i, false));
+                        }
+                    }
+                }
+            }
+
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+            bool healthy = errCode == 0 && rebuildErrors.Count == 0 && surfaceCountAfter == 0;
+
+            return new Dictionary<string, object>
+            {
+                { "success", healthy },
+                { "status", healthy ? "Basarili" : "Sorunlu" },
+                { "feature_name", createdSplitFeat.Name },
+                { "feature_type", createdSplitFeat.GetTypeName2() },
+                { "sketch_used", sketchName.Trim() },
+                { "single_direction", singleDirection },
+                { "flip_direction_used", usedFlip },
+                { "selected_target_faces", targetFaceDetails },
+                { "face_count_before", faceCountBefore },
+                { "face_count_after", faceCountAfter },
+                { "added_faces_count", faceCountAfter - faceCountBefore },
+                { "new_split_faces", newSplitFaces },
+                { "solid_body_count", finalBodies != null ? finalBodies.Length : 0 },
+                { "surface_body_count", surfaceCountAfter },
+                { "rebuild_healthy", healthy },
+                { "rebuild_errors", rebuildErrors },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        private static bool ContainsFaceRef(List<IFace2> list, IFace2 candidate)
+        {
+            foreach (IFace2 f in list)
+            {
+                if (object.ReferenceEquals(f, candidate)) return true;
+            }
+            return false;
+        }
+
+        // 7b11. Inspect exact cross-sections of Loft sketches and trimmed outer shell face
+        public Dictionary<string, object> InspectShellProfile(
+            int faceIndex = 0,
+            double binSizeMm = 100.0,
+            string bodyName = null,
+            string axis = "x",
+            double? bandMinMm = null,
+            double? bandMaxMm = null,
+            double crestOffsetMm = 25.0,
+            string loftFeatureName = null)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            if (binSizeMm <= 0.0 || double.IsNaN(binSizeMm) || double.IsInfinity(binSizeMm))
+            {
+                binSizeMm = 100.0;
+            }
+            string axisNorm = string.IsNullOrWhiteSpace(axis) ? "x" : axis.Trim().ToLowerInvariant();
+            int axisIdx = axisNorm == "y" ? 1 : (axisNorm == "z" ? 2 : 0);
+            int lat1Idx = (axisIdx == 0) ? 1 : 0;
+            int lat2Idx = (axisIdx == 2) ? 1 : 2;
+            string[] axisNames = new string[] { "x", "y", "z" };
+            string primaryAxisName = axisNames[axisIdx];
+            string lat1AxisName = axisNames[lat1Idx];
+            string lat2AxisName = axisNames[lat2Idx];
+            bool hasBandFilter = bandMinMm.HasValue && bandMaxMm.HasValue && bandMaxMm.Value >= bandMinMm.Value;
+            double effCrestOffset = crestOffsetMm >= 0.0 ? crestOffsetMm : 25.0;
+
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            IPartDoc part = (IPartDoc)doc;
+            IBody2 body = FindSolidBodyByScope(part, string.IsNullOrWhiteSpace(bodyName) ? "largest" : bodyName);
+            if (body == null) throw new InvalidOperationException("Hedef kati govde bulunamadi.");
+            object[] rawFaces = body.GetFaces() as object[];
+            if (rawFaces == null || faceIndex < 0 || faceIndex >= rawFaces.Length)
+            {
+                throw new ArgumentException("Gecersiz face_index: " + faceIndex);
+            }
+
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "InspectShellProfile called: body={0}, faceIndex={1}, axis={2}, binSize={3}",
+                body.Name ?? "", faceIndex, primaryAxisName, binSizeMm));
+            CadHudOverlay.UpdateStatus(
+                "DOĞRULANIYOR",
+                "Yüzey kesit profili analiz ediliyor...",
+                string.Format(CultureInfo.InvariantCulture, "Yüzey #{0} ({1} ekseni, {2:0.#} mm)", faceIndex, primaryAxisName.ToUpperInvariant(), binSizeMm),
+                60);
+
+            IFace2 face = rawFaces[faceIndex] as IFace2;
+            float[] tris = face.GetTessTriangles(true) as float[];
+            float[] norms = face.GetTessNorms() as float[];
+            var bins = new SortedDictionary<int, Dictionary<string, object>>();
+
+            if (tris != null)
+            {
+                int vertCount = tris.Length / 3;
+                for (int i = 0; i < vertCount; i++)
+                {
+                    if ((i & 1023) == 0) ThrowIfCancelled();
+                    double[] ptMm = new double[] { tris[i * 3] * 1000.0, tris[i * 3 + 1] * 1000.0, tris[i * 3 + 2] * 1000.0 };
+                    double axVal = ptMm[axisIdx];
+                    double l1 = ptMm[lat1Idx];
+                    double l2 = ptMm[lat2Idx];
+                    double nx = (norms != null && norms.Length > i * 3 + 2) ? norms[i * 3] : 0.0;
+                    double ny = (norms != null && norms.Length > i * 3 + 2) ? norms[i * 3 + 1] : 0.0;
+                    double nz = (norms != null && norms.Length > i * 3 + 2) ? norms[i * 3 + 2] : 0.0;
+
+                    int binKey = (int)Math.Round(axVal / binSizeMm) * (int)Math.Round(binSizeMm);
+                    if (!bins.ContainsKey(binKey))
+                    {
+                        var initBin = new Dictionary<string, object>
+                        {
+                            { "axis", primaryAxisName },
+                            { "bin_center_mm", binKey },
+                            { lat1AxisName + "_min_mm", Math.Round(l1, 2) },
+                            { lat1AxisName + "_max_mm", Math.Round(l1, 2) },
+                            { lat2AxisName + "_min_mm", Math.Round(l2, 2) },
+                            { lat2AxisName + "_max_mm", Math.Round(l2, 2) },
+                            { lat2AxisName + "_at_" + lat1AxisName + "max_mm", Math.Round(l2, 2) },
+                            { lat2AxisName + "_at_" + lat1AxisName + "min_mm", Math.Round(l2, 2) },
+                            { "crest_half_span_" + lat1AxisName + "_mm", 0.0 },
+                            { "crest_normal", new double[] { Math.Round(nx, 3), Math.Round(ny, 3), Math.Round(nz, 3) } }
+                        };
+                        if (hasBandFilter)
+                        {
+                            initBin["band_" + lat1AxisName + "_min_mm"] = null;
+                            initBin["band_" + lat1AxisName + "_max_mm"] = null;
+                        }
+                        bins[binKey] = initBin;
+                    }
+                    var b = bins[binKey];
+                    string l2MinKey = lat2AxisName + "_min_mm";
+                    string l2MaxKey = lat2AxisName + "_max_mm";
+                    string l1MinKey = lat1AxisName + "_min_mm";
+                    string l1MaxKey = lat1AxisName + "_max_mm";
+
+                    if (l2 < Convert.ToDouble(b[l2MinKey], CultureInfo.InvariantCulture)) b[l2MinKey] = Math.Round(l2, 2);
+                    if (l2 > Convert.ToDouble(b[l2MaxKey], CultureInfo.InvariantCulture))
+                    {
+                        b[l2MaxKey] = Math.Round(l2, 2);
+                        b["crest_normal"] = new double[] { Math.Round(nx, 3), Math.Round(ny, 3), Math.Round(nz, 3) };
+                    }
+                    if (l1 > Convert.ToDouble(b[l1MaxKey], CultureInfo.InvariantCulture))
+                    {
+                        b[l1MaxKey] = Math.Round(l1, 2);
+                        b[lat2AxisName + "_at_" + lat1AxisName + "max_mm"] = Math.Round(l2, 2);
+                    }
+                    if (l1 < Convert.ToDouble(b[l1MinKey], CultureInfo.InvariantCulture))
+                    {
+                        b[l1MinKey] = Math.Round(l1, 2);
+                        b[lat2AxisName + "_at_" + lat1AxisName + "min_mm"] = Math.Round(l2, 2);
+                    }
+                    if (hasBandFilter && l2 >= bandMinMm.Value && l2 <= bandMaxMm.Value)
+                    {
+                        string bMinKey = "band_" + lat1AxisName + "_min_mm";
+                        string bMaxKey = "band_" + lat1AxisName + "_max_mm";
+                        if (b[bMaxKey] == null || l1 > Convert.ToDouble(b[bMaxKey], CultureInfo.InvariantCulture)) b[bMaxKey] = Math.Round(l1, 2);
+                        if (b[bMinKey] == null || l1 < Convert.ToDouble(b[bMinKey], CultureInfo.InvariantCulture)) b[bMinKey] = Math.Round(l1, 2);
+                    }
+                }
+
+                string crestKey = "crest_half_span_" + lat1AxisName + "_mm";
+                string maxKey = lat2AxisName + "_max_mm";
+                for (int i = 0; i < vertCount; i++)
+                {
+                    if ((i & 1023) == 0) ThrowIfCancelled();
+                    double[] ptMm = new double[] { tris[i * 3] * 1000.0, tris[i * 3 + 1] * 1000.0, tris[i * 3 + 2] * 1000.0 };
+                    int binKey = (int)Math.Round(ptMm[axisIdx] / binSizeMm) * (int)Math.Round(binSizeMm);
+                    var b = bins[binKey];
+                    double crestMax = Convert.ToDouble(b[maxKey], CultureInfo.InvariantCulture);
+                    if (ptMm[lat2Idx] >= crestMax - effCrestOffset && Math.Abs(ptMm[lat1Idx]) > Convert.ToDouble(b[crestKey], CultureInfo.InvariantCulture))
+                    {
+                        b[crestKey] = Math.Round(Math.Abs(ptMm[lat1Idx]), 2);
+                    }
+                }
+            }
+
+            var loftSections = new List<Dictionary<string, object>>();
+            if (!string.IsNullOrWhiteSpace(loftFeatureName))
+            {
+                IMathUtility mathUtil = app.GetMathUtility() as IMathUtility;
+                IFeature loftFeat = FindFeatureByName(doc, loftFeatureName.Trim());
+                if (loftFeat != null && mathUtil != null)
+                {
+                    IFeature sub = loftFeat.GetFirstSubFeature() as IFeature;
+                    while (sub != null)
+                    {
+                        ThrowIfCancelled();
+                        ISketch sk = sub.GetSpecificFeature2() as ISketch;
+                        if (sk != null)
+                        {
+                            var ptsWorld = new List<double[]>();
+                            IMathTransform inv = sk.ModelToSketchTransform != null ? sk.ModelToSketchTransform.Inverse() as IMathTransform : null;
+                            object[] skPts = sk.GetSketchPoints2() as object[];
+                            if (skPts != null && inv != null)
+                            {
+                                foreach (object spObj in skPts)
+                                {
+                                    ISketchPoint sp = spObj as ISketchPoint;
+                                    if (sp == null) continue;
+                                    double[] wm = TransformPoint(mathUtil, inv, new double[] { sp.X, sp.Y, sp.Z });
+                                    ptsWorld.Add(new double[] { MetersToMm(wm[0]), MetersToMm(wm[1]), MetersToMm(wm[2]) });
+                                }
+                            }
+                            loftSections.Add(new Dictionary<string, object>
+                            {
+                                { "sketch_name", sub.Name },
+                                { "point_count", ptsWorld.Count },
+                                { "points_mm", ptsWorld }
+                            });
+                        }
+                        sub = sub.GetNextSubFeature() as IFeature;
+                    }
+                }
+            }
+
+            var binList = new List<Dictionary<string, object>>(bins.Values);
+            Logger.Info("InspectShellProfile finished in " + sw.ElapsedMilliseconds + " ms (bins=" + binList.Count + ").");
+            var res = new Dictionary<string, object>
+            {
+                { "success", true },
+                { "body_name", body.Name },
+                { "face_index", faceIndex },
+                { "axis", primaryAxisName },
+                { "bin_size_mm", binSizeMm },
+                { "bins", binList },
+                { "elapsed_ms", sw.ElapsedMilliseconds }
+            };
+            if (!string.IsNullOrWhiteSpace(loftFeatureName))
+            {
+                res["loft_feature_name"] = loftFeatureName.Trim();
+                res["loft_sections"] = loftSections;
+            }
+            return res;
+        }
+
+        // 7b12. Helper to find sketch/feature recursively including sub-features
+        private static IFeature FindFeatureRecursive(IModelDoc2 doc, string featureName)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(featureName)) return null;
+            string req = featureName.Trim();
+            IFeature top = FindFeatureByName(doc, req);
+            if (top != null) return top;
+            IFeature f = (IFeature)doc.FirstFeature();
+            while (f != null)
+            {
+                IFeature sub = f.GetFirstSubFeature() as IFeature;
+                while (sub != null)
+                {
+                    if (string.Equals(sub.Name, req, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return sub;
+                    }
+                    sub = sub.GetNextSubFeature() as IFeature;
+                }
+                f = (IFeature)f.GetNextFeature();
+            }
+            return null;
+        }
+
+        // 7b13. Inspect exact segments of an existing sketch in 3D world model coordinates (mm)
+        public Dictionary<string, object> InspectSketch(string sketchName)
+        {
+            if (string.IsNullOrWhiteSpace(sketchName))
+            {
+                throw new ArgumentException("sketch_name belirtilmelidir.");
+            }
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null) throw new InvalidOperationException("Aktif SolidWorks belgesi yok.");
+
+            IFeature skFeat = FindFeatureRecursive(doc, sketchName.Trim());
+            if (skFeat == null) throw new InvalidOperationException("Eskiz bulunamadi: " + sketchName);
+            ISketch sk = skFeat.GetSpecificFeature2() as ISketch;
+            if (sk == null) throw new InvalidOperationException("Belirtilen unsur bir eskiz degil: " + sketchName);
+
+            IMathUtility mathUtil = app.GetMathUtility() as IMathUtility;
+            IMathTransform skToModel = sk.ModelToSketchTransform != null ? sk.ModelToSketchTransform.Inverse() as IMathTransform : null;
+
+            double[] planeOrigMm = new double[] { 0.0, 0.0, 0.0 };
+            double[] planeNormal = new double[] { 0.0, 0.0, 1.0 };
+            if (skToModel != null && mathUtil != null)
+            {
+                double[] om = TransformPoint(mathUtil, skToModel, new double[] { 0.0, 0.0, 0.0 });
+                planeOrigMm = new double[] { MetersToMm(om[0]), MetersToMm(om[1]), MetersToMm(om[2]) };
+                planeNormal = TransformUnitVector(mathUtil, skToModel, new double[] { 0.0, 0.0, 1.0 });
+            }
+
+            var segList = new List<Dictionary<string, object>>();
+            object[] rawSegs = sk.GetSketchSegments() as object[];
+            if (rawSegs != null)
+            {
+                for (int i = 0; i < rawSegs.Length; i++)
+                {
+                    ISketchSegment seg = rawSegs[i] as ISketchSegment;
+                    if (seg == null) continue;
+                    int segType = seg.GetType();
+                    var d = new Dictionary<string, object>
+                    {
+                        { "index", i },
+                        { "type_id", segType },
+                        { "construction", seg.ConstructionGeometry }
+                    };
+                    if (segType == (int)swSketchSegments_e.swSketchLINE)
+                    {
+                        d["type"] = "Line";
+                        ISketchLine ln = seg as ISketchLine;
+                        if (ln != null)
+                        {
+                            ISketchPoint p1 = ln.GetStartPoint2() as ISketchPoint;
+                            ISketchPoint p2 = ln.GetEndPoint2() as ISketchPoint;
+                            if (p1 != null && p2 != null && skToModel != null && mathUtil != null)
+                            {
+                                double[] w1 = TransformPoint(mathUtil, skToModel, new double[] { p1.X, p1.Y, p1.Z });
+                                double[] w2 = TransformPoint(mathUtil, skToModel, new double[] { p2.X, p2.Y, p2.Z });
+                                d["start_mm"] = new double[] { Math.Round(MetersToMm(w1[0]), 4), Math.Round(MetersToMm(w1[1]), 4), Math.Round(MetersToMm(w1[2]), 4) };
+                                d["end_mm"] = new double[] { Math.Round(MetersToMm(w2[0]), 4), Math.Round(MetersToMm(w2[1]), 4), Math.Round(MetersToMm(w2[2]), 4) };
+                            }
+                        }
+                    }
+                    else if (segType == (int)swSketchSegments_e.swSketchARC)
+                    {
+                        d["type"] = "Arc";
+                        ISketchArc arc = seg as ISketchArc;
+                        if (arc != null)
+                        {
+                            ISketchPoint p1 = arc.GetStartPoint2() as ISketchPoint;
+                            ISketchPoint p2 = arc.GetEndPoint2() as ISketchPoint;
+                            ISketchPoint pc = arc.GetCenterPoint2() as ISketchPoint;
+                            d["radius_mm"] = Math.Round(MetersToMm(arc.GetRadius()), 4);
+                            if (skToModel != null && mathUtil != null)
+                            {
+                                if (p1 != null)
+                                {
+                                    double[] w1 = TransformPoint(mathUtil, skToModel, new double[] { p1.X, p1.Y, p1.Z });
+                                    d["start_mm"] = new double[] { Math.Round(MetersToMm(w1[0]), 4), Math.Round(MetersToMm(w1[1]), 4), Math.Round(MetersToMm(w1[2]), 4) };
+                                }
+                                if (p2 != null)
+                                {
+                                    double[] w2 = TransformPoint(mathUtil, skToModel, new double[] { p2.X, p2.Y, p2.Z });
+                                    d["end_mm"] = new double[] { Math.Round(MetersToMm(w2[0]), 4), Math.Round(MetersToMm(w2[1]), 4), Math.Round(MetersToMm(w2[2]), 4) };
+                                }
+                                if (pc != null)
+                                {
+                                    double[] wc = TransformPoint(mathUtil, skToModel, new double[] { pc.X, pc.Y, pc.Z });
+                                    d["center_mm"] = new double[] { Math.Round(MetersToMm(wc[0]), 4), Math.Round(MetersToMm(wc[1]), 4), Math.Round(MetersToMm(wc[2]), 4) };
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        d["type"] = "Other_" + segType;
+                    }
+                    segList.Add(d);
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "success", true },
+                { "sketch_name", skFeat.Name },
+                { "plane_origin_mm", planeOrigMm },
+                { "plane_normal", planeNormal },
+                { "segment_count", segList.Count },
+                { "segments", segList }
+            };
+        }
+
+        // 7b14. Replace geometry of an existing sketch using 3D world polygon coordinates ([x,y,z,r])
+        public Dictionary<string, object> ReplaceSketchPolygon(string sketchName, List<double[]> points3DMm, bool closed = true)
+        {
+            if (string.IsNullOrWhiteSpace(sketchName)) throw new ArgumentException("sketch_name belirtilmelidir.");
+            if (points3DMm == null || points3DMm.Count < (closed ? 3 : 2))
+            {
+                throw new ArgumentException("En az 3 kapali kose noktasi (points) belirtilmelidir.");
+            }
+            ISldWorks app = GetConnectedApp(false, true);
+            IModelDoc2 doc = (IModelDoc2)app.ActiveDoc;
+            if (doc == null || doc.GetType() != (int)swDocumentTypes_e.swDocPART)
+            {
+                throw new InvalidOperationException("Aktif bir Parca (Part) belgesi yok.");
+            }
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+
+            IFeature skFeat = FindFeatureRecursive(doc, sketchName.Trim());
+            if (skFeat == null) throw new InvalidOperationException("Eskiz bulunamadi: " + sketchName);
+
+            bool prevInputDimVal = false;
+            try
+            {
+                prevInputDimVal = app.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate);
+                app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
+            }
+            catch { }
+
+            int lineCount = 0;
+            int arcCount = 0;
+            try
+            {
+                doc.ClearSelection2(true);
+                if (!skFeat.Select2(false, 0))
+                {
+                    throw new InvalidOperationException("Eskiz secilemedi: " + skFeat.Name);
+                }
+                doc.EditSketch();
+                ISketch activeSk = doc.SketchManager.ActiveSketch as ISketch;
+                if (activeSk == null)
+                {
+                    throw new InvalidOperationException("Eskiz duzenleme moduna girilemedi: " + skFeat.Name);
+                }
+
+                // Delete all existing segments in the sketch
+                doc.ClearSelection2(true);
+                object[] oldSegs = activeSk.GetSketchSegments() as object[];
+                if (oldSegs != null && oldSegs.Length > 0)
+                {
+                    for (int i = 0; i < oldSegs.Length; i++)
+                    {
+                        ISketchSegment seg = oldSegs[i] as ISketchSegment;
+                        if (seg != null) seg.SelectByMark(i > 0, 0);
+                    }
+                    doc.EditDelete();
+                }
+                doc.ClearSelection2(true);
+
+                SetSketchDatabaseMode(doc, true);
+                var cleanPts = new List<double[]>(points3DMm);
+                if (closed && cleanPts.Count >= 2)
+                {
+                    double[] f = cleanPts[0];
+                    double[] l = cleanPts[cleanPts.Count - 1];
+                    double d = Math.Sqrt(Math.Pow(l[0] - f[0], 2) + Math.Pow(l[1] - f[1], 2) + Math.Pow(l[2] - f[2], 2));
+                    if (d < 1e-4) cleanPts.RemoveAt(cleanPts.Count - 1);
+                }
+
+                int n = cleanPts.Count;
+                double[][] skPtsM = new double[n][];
+                double[] radiiM = new double[n];
+                for (int i = 0; i < n; i++)
+                {
+                    double[] p = cleanPts[i];
+                    double[] worldM = new double[] { MmToMeters(p[0]), MmToMeters(p[1]), MmToMeters(p[2]) };
+                    skPtsM[i] = ModelToSketchPoint(app, activeSk, worldM);
+                    radiiM[i] = (p.Length >= 4 && p[3] > 0.0) ? MmToMeters(p[3]) : 0.0;
+                }
+
+                DrawAnalyticalSketchContour2D(doc, skPtsM, radiiM, closed, 0.00005, 0.0001, out lineCount, out arcCount);
+                SetSketchDatabaseMode(doc, false);
+                doc.SketchManager.InsertSketch(true);
+            }
+            finally
+            {
+                try { SetSketchDatabaseMode(doc, false); } catch { }
+                try { if (doc.SketchManager.ActiveSketch != null) doc.SketchManager.InsertSketch(true); } catch { }
+                try { app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal); } catch { }
+            }
+
+            doc.ForceRebuild3(false);
+            doc.ViewZoomtofit2();
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+            bool healthy = rebuildErrors.Count == 0;
+
+            return new Dictionary<string, object>
+            {
+                { "success", healthy },
+                { "status", healthy ? "Basarili" : "Sorunlu" },
+                { "sketch_name", skFeat.Name },
+                { "line_segment_count", lineCount },
+                { "arc_segment_count", arcCount },
+                { "rebuild_healthy", healthy },
+                { "rebuild_errors", rebuildErrors },
+                { "geometry_summary", GetSolidGeometrySummary(doc) }
+            };
+        }
+
+        // Helper: compute Parasolid solid-solid boolean intersection volume (mm^3) using non-destructive body copies
+        private static double ComputeBodyOverlapVolumeMm3(IBody2 bodyA, IBody2 bodyB, out int opErr)
+        {
+            opErr = 0;
+            if (bodyA == null || bodyB == null) return 0.0;
+            try
+            {
+                IBody2 copyA = bodyA.Copy() as IBody2;
+                IBody2 copyB = bodyB.Copy() as IBody2;
+                if (copyA == null || copyB == null) return 0.0;
+                object resObj = copyA.Operations2((int)swBodyOperationType_e.SWBODYINTERSECT, copyB, out opErr);
+                object[] resBodies = resObj as object[];
+                if (resBodies == null || resBodies.Length == 0) return 0.0;
+                double totalVolMm3 = 0.0;
+                foreach (object rb in resBodies)
+                {
+                    IBody2 b = rb as IBody2;
+                    if (b == null) continue;
+                    try
+                    {
+                        double[] mp = b.GetMassProperties(0.0) as double[];
+                        if (mp != null && mp.Length >= 4 && mp[3] > 0.0)
+                        {
+                            totalVolMm3 += mp[3] * 1e9;
+                        }
+                    }
+                    catch { }
+                }
+                return Math.Round(totalVolMm3, 4);
+            }
+            catch
+            {
+                opErr = -1;
+                return 0.0;
+            }
+        }
+
+        private static double MinDistancePointToBodyMm(IBody2 body, double[] ptMm)
+        {
+            if (body == null || ptMm == null || ptMm.Length < 3) return double.MaxValue;
+            double tx = MmToMeters(ptMm[0]);
+            double ty = MmToMeters(ptMm[1]);
+            double tz = MmToMeters(ptMm[2]);
+            double bestM = double.MaxValue;
+            object[] faces = body.GetFaces() as object[];
+            if (faces == null) return double.MaxValue;
+            foreach (object fObj in faces)
+            {
+                IFace2 f = fObj as IFace2;
+                if (f == null) continue;
+                try
+                {
+                    double[] cp = f.GetClosestPointOn(tx, ty, tz) as double[];
+                    if (cp != null && cp.Length >= 3)
+                    {
+                        double d = Math.Sqrt(Math.Pow(cp[0] - tx, 2) + Math.Pow(cp[1] - ty, 2) + Math.Pow(cp[2] - tz, 2));
+                        if (d < bestM) bestM = d;
+                    }
+                }
+                catch { }
+            }
+            return MetersToMm(bestM);
+        }
+
+        private static int CountBodyCheck3Faults(IBody2 body, out int invalidFaces, out int invalidEdges, out int openEdges)
+        {
+            invalidFaces = 0;
+            invalidEdges = 0;
+            openEdges = 0;
+            if (body == null) return 0;
+            int faults = 0;
+            try
+            {
+                IFaultEntity fe = body.Check3 as IFaultEntity;
+                if (fe != null)
+                {
+                    faults = fe.Count;
+                    for (int k = 0; k < faults; k++)
+                    {
+                        object ent = fe.get_Entity2(k);
+                        if (ent is IFace2) invalidFaces++;
+                        else if (ent is IEdge) invalidEdges++;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                object[] edges = body.GetEdges() as object[];
+                if (edges != null)
+                {
+                    foreach (object eObj in edges)
+                    {
+                        IEdge e = eObj as IEdge;
+                        if (e == null) continue;
+                        object[] adj = e.GetTwoAdjacentFaces2() as object[];
+                        int cnt = 0;
+                        if (adj != null)
+                        {
+                            foreach (object a in adj) if (a != null) cnt++;
+                        }
+                        if (cnt < 2) openEdges++;
+                    }
+                }
+            }
+            catch { }
+            return faults;
+        }
+
+        // 7b15. Create conformal 3D solid body from a curved/planar Split Line face via 0 mm Offset Surface -> Outward Thicken (Merge=OFF)
+        public Dictionary<string, object> ThickenFaceToSolidBody(
+            int? faceIndex,
+            double[] facePointMm,
+            string featureNameFilter,
+            double thicknessMm,
+            string bodyName,
+            string offsetFeatureName,
+            int sourceBodyIndex = 0,
+            double maxFaceDistMm = 20.0)
+        {
+            if (thicknessMm <= 0.0) throw new ArgumentException("thickness_mm pozitif olmalidir.");
+            if (!faceIndex.HasValue && (facePointMm == null || facePointMm.Length < 3) && string.IsNullOrWhiteSpace(featureNameFilter))
+            {
+                throw new ArgumentException("face_index, face_point_mm veya feature_name_filter belirtilmelidir.");
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "ThickenFaceToSolidBody called: bodyName={0}, thickMm={1}, featFilter={2}",
+                bodyName ?? "", thicknessMm, featureNameFilter ?? ""));
+            CadHudOverlay.UpdateStatus(
+                "ÇİZİYOR",
+                "Yüzey kalınlaştırma (Offset + Thicken) uygulanıyor...",
+                string.Format(CultureInfo.InvariantCulture, "{0:0.##} mm ({1})", thicknessMm, string.IsNullOrWhiteSpace(bodyName) ? "Yeni Gövde" : bodyName),
+                75);
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] solidBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (solidBodies == null || solidBodies.Length <= sourceBodyIndex)
+            {
+                throw new InvalidOperationException("Kaynak kati govde bulunamadi (source_body_index=" + sourceBodyIndex + ").");
+            }
+            IBody2 cabinBody = solidBodies[sourceBodyIndex] as IBody2;
+            object[] rawFaces = cabinBody.GetFaces() as object[];
+            if (rawFaces == null || rawFaces.Length == 0) throw new InvalidOperationException("Kaynak govdede yuzey yok.");
+
+            IFace2 targetFace = null;
+            int resolvedFaceIdx = -1;
+            if (faceIndex.HasValue)
+            {
+                if (faceIndex.Value < 0 || faceIndex.Value >= rawFaces.Length)
+                    throw new ArgumentException("Gecersiz face_index: " + faceIndex.Value);
+                targetFace = rawFaces[faceIndex.Value] as IFace2;
+                resolvedFaceIdx = faceIndex.Value;
+            }
+            else
+            {
+                double bestDistM = double.MaxValue;
+                bool hasPt = facePointMm != null && facePointMm.Length >= 3;
+                double tx = hasPt ? MmToMeters(facePointMm[0]) : 0.0;
+                double ty = hasPt ? MmToMeters(facePointMm[1]) : 0.0;
+                double tz = hasPt ? MmToMeters(facePointMm[2]) : 0.0;
+
+                for (int i = 0; i < rawFaces.Length; i++)
+                {
+                    IFace2 f = rawFaces[i] as IFace2;
+                    if (f == null) continue;
+                    if (!string.IsNullOrWhiteSpace(featureNameFilter))
+                    {
+                        string fn = "";
+                        try { IFeature ff = f.GetFeature() as IFeature; if (ff != null) fn = ff.Name ?? ""; } catch { }
+                        if (fn.IndexOf(featureNameFilter.Trim(), StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    }
+                    if (!hasPt)
+                    {
+                        targetFace = f;
+                        resolvedFaceIdx = i;
+                        break;
+                    }
+                    try
+                    {
+                        double[] cp = f.GetClosestPointOn(tx, ty, tz) as double[];
+                        if (cp != null && cp.Length >= 3)
+                        {
+                            double d = Math.Sqrt(Math.Pow(cp[0] - tx, 2) + Math.Pow(cp[1] - ty, 2) + Math.Pow(cp[2] - tz, 2));
+                            if (d < bestDistM)
+                            {
+                                bestDistM = d;
+                                targetFace = f;
+                                resolvedFaceIdx = i;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (hasPt && MetersToMm(bestDistM) > maxFaceDistMm)
+                {
+                    throw new InvalidOperationException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Hedef yuzey bulunamadi (en yakin mesafe={0:F2} mm > {1:F1} mm).",
+                        MetersToMm(bestDistM), maxFaceDistMm));
+                }
+            }
+
+            if (targetFace == null) throw new InvalidOperationException("Hedef yuzey secilemedi.");
+
+            Dictionary<string, object> srcInfo = BuildFaceInspectionDict(targetFace, resolvedFaceIdx, false, true);
+            double srcAreaMm2 = Convert.ToDouble(srcInfo["area_mm2"], CultureInfo.InvariantCulture);
+            double[] srcCenterMm = srcInfo["center_mm"] as double[];
+            double[] srcNormal = srcInfo["normal"] as double[];
+
+            // Step 1: Create 0 mm Offset Surface from targetFace
+            var beforeFeats = new HashSet<IFeature>();
+            IFeature fw = (IFeature)doc.FirstFeature();
+            while (fw != null) { beforeFeats.Add(fw); fw = (IFeature)fw.GetNextFeature(); }
+
+            var beforeSheetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            object[] sheetsBefore = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            if (sheetsBefore != null)
+            {
+                foreach (object sb in sheetsBefore) { IBody2 b = sb as IBody2; if (b != null && !string.IsNullOrEmpty(b.Name)) beforeSheetNames.Add(b.Name); }
+            }
+
+            IFeature offsetFeat = null;
+            IFeature thickenFeat = null;
+            IBody2 newGlassBody = null;
+            int usedSide = 0;
+            double finalOverlapMm3 = 0.0;
+            double finalProbeOutMm = 0.0;
+            double finalProbeInMm = 0.0;
+            var attemptLogs = new List<string>();
+
+            IFeatureManager fm;
+            IModelView mv;
+            FreezeViewportAndTree(doc, out fm, out mv);
+            try
+            {
+                doc.ClearSelection2(true);
+                ISelectionMgr selMgr = (ISelectionMgr)doc.SelectionManager;
+                SelectData sd1 = selMgr.CreateSelectData();
+                if (sd1 != null) sd1.Mark = 1;
+                if (!((IEntity)targetFace).Select4(false, sd1))
+                {
+                    throw new InvalidOperationException("Hedef yuzey Mark=1 ile secilemedi.");
+                }
+
+                doc.InsertOffsetSurface(0.0, false);
+                doc.ClearSelection2(true);
+                doc.ForceRebuild3(false);
+
+                IFeature fa = (IFeature)doc.FirstFeature();
+                while (fa != null)
+                {
+                    if (!beforeFeats.Contains(fa)) offsetFeat = fa;
+                    fa = (IFeature)fa.GetNextFeature();
+                }
+                if (offsetFeat == null) throw new InvalidOperationException("0 mm Offset Surface unsuru olusturulamadi.");
+
+                if (!string.IsNullOrWhiteSpace(offsetFeatureName))
+                {
+                    try { offsetFeat.Name = offsetFeatureName.Trim(); } catch { }
+                }
+
+                object[] sheetsAfter = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+                IBody2 newSheet = null;
+                if (sheetsAfter != null)
+                {
+                    foreach (object sb in sheetsAfter)
+                    {
+                        IBody2 b = sb as IBody2;
+                        if (b != null && !beforeSheetNames.Contains(b.Name ?? ""))
+                        {
+                            newSheet = b;
+                        }
+                    }
+                    if (newSheet == null && sheetsAfter.Length > 0) newSheet = sheetsAfter[sheetsAfter.Length - 1] as IBody2;
+                }
+                if (newSheet == null)
+                {
+                    try { doc.ClearSelection2(true); if (offsetFeat.Select2(false, 0)) doc.Extension.DeleteSelection2(0); } catch { }
+                    throw new InvalidOperationException("0 mm Offset Surface govdesi (SurfaceBody) olusturulamadi.");
+                }
+
+                // Step 2: Thicken outward by thicknessMm with Merge=false, auto-verifying outward direction & 0 overlap
+                var beforeSolidNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                object[] solidsBeforeThicken = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+                if (solidsBeforeThicken != null)
+                {
+                    foreach (object sb in solidsBeforeThicken) { IBody2 b = sb as IBody2; if (b != null && !string.IsNullOrEmpty(b.Name)) beforeSolidNames.Add(b.Name); }
+                }
+
+                double[] probeOutMm = new double[]
+                {
+                    srcCenterMm[0] + srcNormal[0] * thicknessMm,
+                    srcCenterMm[1] + srcNormal[1] * thicknessMm,
+                    srcCenterMm[2] + srcNormal[2] * thicknessMm
+                };
+                double[] probeInMm = new double[]
+                {
+                    srcCenterMm[0] - srcNormal[0] * thicknessMm,
+                    srcCenterMm[1] - srcNormal[1] * thicknessMm,
+                    srcCenterMm[2] - srcNormal[2] * thicknessMm
+                };
+
+                int[] sideAttempts = new int[] { 0, 1 };
+                foreach (int trySide in sideAttempts)
+                {
+                    ThrowIfCancelled();
+                    object[] curSheets = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+                    IBody2 curSheet = null;
+                    if (curSheets != null)
+                    {
+                        foreach (object sb in curSheets)
+                        {
+                            IBody2 b = sb as IBody2;
+                            if (b != null && !beforeSheetNames.Contains(b.Name ?? "")) curSheet = b;
+                        }
+                        if (curSheet == null && curSheets.Length > 0) curSheet = curSheets[curSheets.Length - 1] as IBody2;
+                    }
+
+                    doc.ClearSelection2(true);
+                    bool selOk = false;
+                    if (curSheet != null && !string.IsNullOrEmpty(curSheet.Name))
+                    {
+                        selOk = doc.Extension.SelectByID2(curSheet.Name, "SURFACEBODY", 0.0, 0.0, 0.0, false, 1, null, 0);
+                    }
+                    if (!selOk || selMgr.GetSelectedObjectCount2(1) == 0)
+                    {
+                        doc.ClearSelection2(true);
+                        selOk = offsetFeat.Select2(false, 1);
+                    }
+                    if (!selOk) throw new InvalidOperationException("Offset yuzeyi Thicken icin secilemedi: " + offsetFeat.Name);
+
+                    IFeature candFeat = doc.FeatureManager.FeatureBossThicken(
+                        MmToMeters(thicknessMm),
+                        trySide,
+                        0,
+                        false,
+                        false,
+                        false,
+                        false) as IFeature;
+                    doc.ClearSelection2(true);
+                    doc.ForceRebuild3(false);
+
+                    if (candFeat == null)
+                    {
+                        attemptLogs.Add("side=" + trySide + ": candFeat=null");
+                        continue;
+                    }
+
+                    object[] solidsAfter = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+                    IBody2 candBody = null;
+                    IBody2 curCabin = null;
+                    int maxCabinFaces = -1;
+                    if (solidsAfter != null)
+                    {
+                        foreach (object sb in solidsAfter)
+                        {
+                            IBody2 b = sb as IBody2;
+                            if (b == null) continue;
+                            if (string.Equals(b.Name, candFeat.Name, StringComparison.OrdinalIgnoreCase) || !beforeSolidNames.Contains(b.Name ?? ""))
+                            {
+                                candBody = b;
+                            }
+                        }
+                        foreach (object sb in solidsAfter)
+                        {
+                            IBody2 b = sb as IBody2;
+                            if (b == null || object.ReferenceEquals(b, candBody)) continue;
+                            if (candBody != null && string.Equals(b.Name, candBody.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                            int fc = b.GetFaceCount();
+                            if (fc > maxCabinFaces)
+                            {
+                                maxCabinFaces = fc;
+                                curCabin = b;
+                            }
+                        }
+                    }
+                    if (curCabin == null) curCabin = cabinBody;
+
+                    if (candBody == null)
+                    {
+                        attemptLogs.Add("side=" + trySide + ": candBody=null feat=" + candFeat.Name);
+                        doc.ClearSelection2(true);
+                        if (candFeat.Select2(false, 0)) doc.Extension.DeleteSelection2(0);
+                        doc.ForceRebuild3(false);
+                        continue;
+                    }
+
+                    double dOut = MinDistancePointToBodyMm(candBody, probeOutMm);
+                    double dIn = MinDistancePointToBodyMm(candBody, probeInMm);
+                    int opErr;
+                    double overlapVol = ComputeBodyOverlapVolumeMm3(curCabin, candBody, out opErr);
+                    attemptLogs.Add(string.Format(CultureInfo.InvariantCulture, "side={0}: feat={1} body={2} cabin={3} dOut={4:F3} dIn={5:F3} overlap={6:F2} err={7}",
+                        trySide, candFeat.Name, candBody.Name, curCabin != null ? curCabin.Name : "null", dOut, dIn, overlapVol, opErr));
+
+                    bool isOutward = (dOut < dIn) && (overlapVol <= 0.1);
+                    if (isOutward || trySide == 1)
+                    {
+                        thickenFeat = candFeat;
+                        newGlassBody = candBody;
+                        cabinBody = curCabin;
+                        usedSide = trySide;
+                        finalOverlapMm3 = overlapVol;
+                        finalProbeOutMm = Math.Round(dOut, 4);
+                        finalProbeInMm = Math.Round(dIn, 4);
+                        break;
+                    }
+
+                    doc.ClearSelection2(true);
+                    if (candFeat.Select2(false, 0))
+                    {
+                        doc.Extension.DeleteSelection2(0);
+                    }
+                    doc.ClearSelection2(true);
+                    doc.ForceRebuild3(false);
+                }
+
+                if (thickenFeat == null || newGlassBody == null)
+                {
+                    try
+                    {
+                        doc.ClearSelection2(true);
+                        if (offsetFeat != null && offsetFeat.Select2(false, 0)) doc.Extension.DeleteSelection2(0);
+                        doc.ForceRebuild3(false);
+                    }
+                    catch { }
+                    throw new InvalidOperationException("FeatureBossThicken basarisiz oldu: " + (bodyName ?? offsetFeat.Name));
+                }
+
+                if (!string.IsNullOrWhiteSpace(bodyName))
+                {
+                    string bn = bodyName.Trim();
+                    try { thickenFeat.Name = bn; } catch { }
+                    try { newGlassBody.Name = bn; } catch { }
+                    doc.ForceRebuild3(false);
+                }
+            }
+            finally
+            {
+                RestoreViewportAndTree(fm, mv);
+            }
+            Logger.Info("ThickenFaceToSolidBody finished in " + sw.ElapsedMilliseconds + " ms: body=" + (newGlassBody != null ? newGlassBody.Name : ""));
+            // Re-fetch bodies after rename
+            object[] finalSolids = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] finalSheets = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int finalSolidCount = finalSolids != null ? finalSolids.Length : 0;
+            int finalSheetCount = finalSheets != null ? finalSheets.Length : 0;
+
+            IBody2 finalCabin = cabinBody;
+            int maxFinalFaces = -1;
+            if (finalSolids != null)
+            {
+                foreach (object sb in finalSolids)
+                {
+                    IBody2 b = sb as IBody2;
+                    if (b == null) continue;
+                    if (!string.IsNullOrWhiteSpace(bodyName) && string.Equals(b.Name, bodyName.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                    int fc = b.GetFaceCount();
+                    if (fc > maxFinalFaces) { maxFinalFaces = fc; finalCabin = b; }
+                }
+            }
+            IBody2 finalGlass = newGlassBody;
+            if (finalSolids != null && !string.IsNullOrWhiteSpace(bodyName))
+            {
+                foreach (object sb in finalSolids)
+                {
+                    IBody2 b = sb as IBody2;
+                    if (b != null && string.Equals(b.Name, bodyName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        finalGlass = b;
+                        break;
+                    }
+                }
+            }
+
+            double glassVolMm3 = 0.0;
+            double glassAreaMm2 = 0.0;
+            try
+            {
+                double[] mp = finalGlass.GetMassProperties(0.0) as double[];
+                if (mp != null && mp.Length >= 5)
+                {
+                    glassVolMm3 = Math.Round(mp[3] * 1e9, 2);
+                    glassAreaMm2 = Math.Round(mp[4] * 1e6, 2);
+                }
+            }
+            catch { }
+
+            double minGapMm = -1.0;
+            try
+            {
+                object pt1 = null, pt2 = null;
+                double distM = doc.ClosestDistance(finalCabin, finalGlass, out pt1, out pt2);
+                minGapMm = Math.Round(MetersToMm(distM), 5);
+            }
+            catch { }
+
+            int invF, invE, openE;
+            int check3Faults = CountBodyCheck3Faults(finalGlass, out invF, out invE, out openE);
+            List<Dictionary<string, object>> rebuildErrors = CollectRebuildErrors(doc);
+            bool healthy = check3Faults == 0 && openE == 0 && finalOverlapMm3 <= 0.01 && rebuildErrors.Count == 0 && finalSheetCount == 0;
+
+            return new Dictionary<string, object>
+            {
+                { "success", healthy },
+                { "status", healthy ? "Basarili" : "Sorunlu" },
+                { "body_name", finalGlass.Name },
+                { "feature_name", thickenFeat.Name },
+                { "offset_feature_name", offsetFeat.Name },
+                { "side_used", usedSide },
+                { "thickness_mm", thicknessMm },
+                { "source_face_index", resolvedFaceIdx },
+                { "source_face_area_mm2", srcAreaMm2 },
+                { "glass_volume_mm3", glassVolMm3 },
+                { "glass_surface_area_mm2", glassAreaMm2 },
+                { "effective_thickness_mm", srcAreaMm2 > 1.0 ? Math.Round(glassVolMm3 / srcAreaMm2, 4) : 0.0 },
+                { "probe_dist_out_mm", finalProbeOutMm },
+                { "probe_dist_in_mm", finalProbeInMm },
+                { "overlap_with_cabin_mm3", finalOverlapMm3 },
+                { "min_gap_to_cabin_mm", minGapMm },
+                { "check3_fault_count", check3Faults },
+                { "invalid_faces", invF },
+                { "invalid_edges", invE },
+                { "open_edges", openE },
+                { "solid_body_count", finalSolidCount },
+                { "surface_body_count", finalSheetCount },
+                { "attempt_logs", attemptLogs },
+                { "rebuild_healthy", rebuildErrors.Count == 0 },
+                { "rebuild_errors", rebuildErrors }
+            };
+        }
+
+        // 7b16. Multi-body Part Interference Detection + per-body Check3 + ClosestDistance contact verification
+        public Dictionary<string, object> CheckPartBodyInterference(string mainBodyName = null)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            Logger.Info("CheckPartBodyInterference called (mainBodyName=" + (mainBodyName ?? "") + ").");
+            CadHudOverlay.UpdateStatus(
+                "DOĞRULANIYOR",
+                "Gövde girişim ve temas testi çalıştırılıyor...",
+                "Çok gövdeli Check3 + Parasolid hacim kontrolü",
+                70);
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] solidBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] sheetBodies = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int solidCount = solidBodies != null ? solidBodies.Length : 0;
+            int surfaceCount = sheetBodies != null ? sheetBodies.Length : 0;
+
+            if (!string.IsNullOrWhiteSpace(mainBodyName) && solidCount > 0)
+            {
+                IBody2 b0 = solidBodies[0] as IBody2;
+                if (b0 != null)
+                {
+                    try { b0.Name = mainBodyName.Trim(); } catch { }
+                }
+            }
+
+            var bodiesList = new List<IBody2>();
+            var bodyReports = new List<Dictionary<string, object>>();
+            int totalCheck3Faults = 0;
+            int totalInvalidFaces = 0;
+            int totalInvalidEdges = 0;
+            int totalOpenEdges = 0;
+
+            for (int i = 0; i < solidCount; i++)
+            {
+                IBody2 b = solidBodies[i] as IBody2;
+                if (b == null) continue;
+                bodiesList.Add(b);
+                int invF, invE, openE;
+                int faults = CountBodyCheck3Faults(b, out invF, out invE, out openE);
+                totalCheck3Faults += faults;
+                totalInvalidFaces += invF;
+                totalInvalidEdges += invE;
+                totalOpenEdges += openE;
+
+                double volMm3 = 0.0, areaMm2 = 0.0;
+                try
+                {
+                    double[] mp = b.GetMassProperties(0.0) as double[];
+                    if (mp != null && mp.Length >= 5)
+                    {
+                        volMm3 = Math.Round(mp[3] * 1e9, 2);
+                        areaMm2 = Math.Round(mp[4] * 1e6, 2);
+                    }
+                }
+                catch { }
+
+                double[] bMin = null, bMax = null;
+                try
+                {
+                    double[] box = b.GetBodyBox() as double[];
+                    if (box != null && box.Length >= 6)
+                    {
+                        bMin = new double[] { Math.Round(MetersToMm(box[0]), 2), Math.Round(MetersToMm(box[1]), 2), Math.Round(MetersToMm(box[2]), 2) };
+                        bMax = new double[] { Math.Round(MetersToMm(box[3]), 2), Math.Round(MetersToMm(box[4]), 2), Math.Round(MetersToMm(box[5]), 2) };
+                    }
+                }
+                catch { }
+
+                bodyReports.Add(new Dictionary<string, object>
+                {
+                    { "index", i },
+                    { "name", b.Name },
+                    { "face_count", b.GetFaceCount() },
+                    { "edge_count", b.GetEdgeCount() },
+                    { "volume_mm3", volMm3 },
+                    { "surface_area_mm2", areaMm2 },
+                    { "check3_fault_count", faults },
+                    { "invalid_faces", invF },
+                    { "invalid_edges", invE },
+                    { "open_edges", openE },
+                    { "bbox_min_mm", bMin },
+                    { "bbox_max_mm", bMax }
+                });
+            }
+
+            var pairReports = new List<Dictionary<string, object>>();
+            int interferingPairs = 0;
+            double totalOverlapMm3 = 0.0;
+
+            for (int i = 0; i < bodiesList.Count; i++)
+            {
+                ThrowIfCancelled();
+                for (int j = i + 1; j < bodiesList.Count; j++)
+                {
+                    ThrowIfCancelled();
+                    IBody2 bA = bodiesList[i];
+                    IBody2 bB = bodiesList[j];
+                    int opErr;
+                    double overlapMm3 = ComputeBodyOverlapVolumeMm3(bA, bB, out opErr);
+                    double minDistMm = -1.0;
+                    try
+                    {
+                        object ptA = null, ptB = null;
+                        double dm = doc.ClosestDistance(bA, bB, out ptA, out ptB);
+                        minDistMm = Math.Round(MetersToMm(dm), 5);
+                    }
+                    catch { }
+
+                    bool isInterfering = overlapMm3 > 0.01;
+                    if (isInterfering)
+                    {
+                        interferingPairs++;
+                        totalOverlapMm3 += overlapMm3;
+                    }
+
+                    pairReports.Add(new Dictionary<string, object>
+                    {
+                        { "body_a", bA.Name },
+                        { "body_b", bB.Name },
+                        { "overlap_volume_mm3", overlapMm3 },
+                        { "min_distance_mm", minDistMm },
+                        { "is_conformal_touch", !isInterfering && minDistMm >= 0.0 && minDistMm <= 0.005 },
+                        { "interfering", isInterfering },
+                        { "boolean_op_code", opErr }
+                    });
+                }
+            }
+
+            bool passed = surfaceCount == 0 && totalCheck3Faults == 0 && totalInvalidFaces == 0 && totalInvalidEdges == 0 && totalOpenEdges == 0 && interferingPairs == 0;
+            return new Dictionary<string, object>
+            {
+                { "success", true },
+                { "passed", passed },
+                { "solid_body_count", solidCount },
+                { "surface_body_count", surfaceCount },
+                { "total_check3_faults", totalCheck3Faults },
+                { "total_invalid_faces", totalInvalidFaces },
+                { "total_invalid_edges", totalInvalidEdges },
+                { "total_open_edges", totalOpenEdges },
+                { "interfering_pair_count", interferingPairs },
+                { "total_overlap_volume_mm3", Math.Round(totalOverlapMm3, 4) },
+                { "bodies", bodyReports },
+                { "pairs", pairReports }
+            };
+        }
+
+        private IBody2 FindSolidBodyByScope(IPartDoc part, string scopeSpec)
+        {
+            object[] rawBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (rawBodies == null || rawBodies.Length == 0) return null;
+
+            bool pickLargest = string.IsNullOrWhiteSpace(scopeSpec)
+                || string.Equals(scopeSpec.Trim(), "largest", StringComparison.OrdinalIgnoreCase);
+
+            if (!pickLargest)
+            {
+                string want = scopeSpec.Trim();
+                foreach (object o in rawBodies)
+                {
+                    IBody2 b = o as IBody2;
+                    if (b != null && string.Equals(b.Name, want, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return b;
+                    }
+                }
+            }
+
+            IBody2 largest = null;
+            double bestVol = -1.0;
+            foreach (object o in rawBodies)
+            {
+                IBody2 b = o as IBody2;
+                if (b == null) continue;
+                double v = GetBodyVolumeMm3(b);
+                if (v > bestVol)
+                {
+                    bestVol = v;
+                    largest = b;
+                }
+            }
+            return largest;
+        }
+
+        private static double GetBodyVolumeMm3(IBody2 body)
+        {
+            if (body == null) return 0.0;
+            try
+            {
+                double[] mp = body.GetMassProperties(0.0) as double[];
+                if (mp != null && mp.Length >= 4)
+                {
+                    return mp[3] * 1e9;
+                }
+            }
+            catch { }
+            return 0.0;
+        }
+
+        private static void EnsureExtrudeBodyScope(IModelDoc2 doc, IFeature extrudeFeat, IBody2 targetBody)
+        {
+            if (doc == null || extrudeFeat == null || targetBody == null) return;
+            try
+            {
+                IExtrudeFeatureData2 data = extrudeFeat.GetDefinition() as IExtrudeFeatureData2;
+                if (data == null) return;
+                if (data.AccessSelections(doc, null))
+                {
+                    bool needMod = false;
+                    if (!data.Merge) { data.Merge = true; needMod = true; }
+                    if (!data.FeatureScope) { data.FeatureScope = true; needMod = true; }
+                    if (data.AutoSelect) { data.AutoSelect = false; needMod = true; }
+
+                    bool targetAlreadyMatches = false;
+                    object[] scoped = data.FeatureScopeBodies as object[];
+                    if (scoped != null && scoped.Length == 1)
+                    {
+                        IBody2 scopedBody = scoped[0] as IBody2;
+                        if (scopedBody != null &&
+                            (object.ReferenceEquals(scopedBody, targetBody) ||
+                             string.Equals(scopedBody.Name ?? "", targetBody.Name ?? "", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            targetAlreadyMatches = true;
+                        }
+                    }
+
+                    if (!targetAlreadyMatches)
+                    {
+                        data.FeatureScopeBodies = new object[] { targetBody };
+                        needMod = true;
+                    }
+                    if (needMod)
+                    {
+                        extrudeFeat.ModifyDefinition(data, doc, null);
+                    }
+                    else
+                    {
+                        data.ReleaseSelectionAccess();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("EnsureExtrudeBodyScope warning: " + ex.Message);
+            }
+        }
+
+        // 7b16b. Sketch on a planar SplitLine face -> Convert Entities -> Boss-Extrude (Merge ONLY with main body) + Delta V > 0 auto-direction verification
+        public Dictionary<string, object> ExtrudeFaceConvertEntities(
+            string featureNameFilter,
+            double[] facePointMm,
+            double maxFaceAreaMm2,
+            double depthMm,
+            string targetBodyScope,
+            string sketchName,
+            string featureName,
+            bool ensurePositiveVolumeDelta = true)
+        {
+            if (depthMm <= 0.0) throw new ArgumentException("depth_mm pozitif olmalidir.");
+            if (string.IsNullOrWhiteSpace(featureNameFilter) && (facePointMm == null || facePointMm.Length < 3))
+            {
+                throw new ArgumentException("feature_name_filter veya face_point_mm belirtilmelidir.");
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "ExtrudeFaceConvertEntities called: filter={0}, depthMm={1}, scope={2}",
+                featureNameFilter ?? "", depthMm, targetBodyScope ?? ""));
+            CadHudOverlay.UpdateStatus(
+                "ÇİZİYOR",
+                "Yüzey konturu Convert Entities ile ekstrüze ediliyor...",
+                string.Format(CultureInfo.InvariantCulture, "{0} ({1:0.#} mm)", string.IsNullOrWhiteSpace(featureName) ? (featureNameFilter ?? "Extrude") : featureName, depthMm),
+                75);
+
+            IPartDoc part = (IPartDoc)doc;
+            IBody2 mainBody = FindSolidBodyByScope(part, targetBodyScope);
+            if (mainBody == null)
+            {
+                throw new InvalidOperationException("Ana kati govde bulunamadi.");
+            }
+
+            string mainBodyNameBefore = mainBody.Name;
+            double mainVolBeforeMm3 = GetBodyVolumeMm3(mainBody);
+
+            var otherBodiesBefore = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            object[] allBodiesBefore = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            int solidCountBefore = allBodiesBefore != null ? allBodiesBefore.Length : 0;
+            if (allBodiesBefore != null)
+            {
+                foreach (object o in allBodiesBefore)
+                {
+                    IBody2 b = o as IBody2;
+                    if (b == null || string.Equals(b.Name, mainBodyNameBefore, StringComparison.OrdinalIgnoreCase)) continue;
+                    otherBodiesBefore[b.Name] = GetBodyVolumeMm3(b);
+                }
+            }
+
+            object[] rawFaces = mainBody.GetFaces() as object[];
+            if (rawFaces == null || rawFaces.Length == 0)
+            {
+                throw new InvalidOperationException("Ana govdede yuzey bulunamadi.");
+            }
+
+            bool hasPt = facePointMm != null && facePointMm.Length >= 3;
+            double tx = hasPt ? MmToMeters(facePointMm[0]) : 0.0;
+            double ty = hasPt ? MmToMeters(facePointMm[1]) : 0.0;
+            double tz = hasPt ? MmToMeters(facePointMm[2]) : 0.0;
+
+            IFace2 targetFace = null;
+            int resolvedFaceIdx = -1;
+            double bestScore = double.MaxValue;
+
+            for (int i = 0; i < rawFaces.Length; i++)
+            {
+                IFace2 f = rawFaces[i] as IFace2;
+                if (f == null) continue;
+                ISurface surf = f.GetSurface() as ISurface;
+                if (surf == null || !surf.IsPlane()) continue;
+
+                if (!string.IsNullOrWhiteSpace(featureNameFilter))
+                {
+                    string fn = "";
+                    try { IFeature ff = f.GetFeature() as IFeature; if (ff != null) fn = ff.Name ?? ""; } catch { }
+                    if (fn.IndexOf(featureNameFilter.Trim(), StringComparison.OrdinalIgnoreCase) < 0) continue;
+                }
+
+                double areaMm2 = f.GetArea() * 1e6;
+                if (maxFaceAreaMm2 > 0.0 && areaMm2 > maxFaceAreaMm2) continue;
+
+                double score = areaMm2;
+                if (hasPt)
+                {
+                    try
+                    {
+                        double[] cp = f.GetClosestPointOn(tx, ty, tz) as double[];
+                        if (cp != null && cp.Length >= 3)
+                        {
+                            double distMm = MetersToMm(Math.Sqrt(
+                                Math.Pow(cp[0] - tx, 2) + Math.Pow(cp[1] - ty, 2) + Math.Pow(cp[2] - tz, 2)));
+                            score = distMm;
+                        }
+                        else continue;
+                    }
+                    catch { continue; }
+                }
+
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    targetFace = f;
+                    resolvedFaceIdx = i;
+                }
+            }
+
+            if (targetFace == null || (hasPt && bestScore > 25.0))
+            {
+                throw new InvalidOperationException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Hedef duzlemsel SplitLine yuzeyi bulunamadi (filter='{0}', bestScore={1:F2}).",
+                    featureNameFilter ?? "", bestScore));
+            }
+
+            Dictionary<string, object> faceInfo = BuildFaceInspectionDict(targetFace, resolvedFaceIdx, false, true);
+            double faceAreaMm2 = Convert.ToDouble(faceInfo["area_mm2"], CultureInfo.InvariantCulture);
+            double expectedDeltaVolMm3 = faceAreaMm2 * depthMm;
+
+            // Snapshot features before creating sketch
+            var featsBeforeSketch = new HashSet<IFeature>();
+            IFeature fw = (IFeature)doc.FirstFeature();
+            while (fw != null) { featsBeforeSketch.Add(fw); fw = (IFeature)fw.GetNextFeature(); }
+
+            // Open sketch directly on targetFace and Convert Entities (guaranteed exit in finally on exception)
+            int segCount = 0;
+            bool inSketch = false;
+            try
+            {
+                doc.ClearSelection2(true);
+                if (!((IEntity)targetFace).Select4(false, null))
+                {
+                    throw new InvalidOperationException("Hedef yuzey cizim acmak icin secilemedi.");
+                }
+                doc.SketchManager.InsertSketch(true);
+                inSketch = true;
+                ISketch activeSk = doc.SketchManager.ActiveSketch as ISketch;
+                if (activeSk == null)
+                {
+                    throw new InvalidOperationException("Hedef yuzey uzerinde cizim acilamadi.");
+                }
+
+                doc.ClearSelection2(true);
+                ((IEntity)targetFace).Select4(false, null);
+                doc.SketchManager.SketchUseEdge3(false, false);
+
+                object[] skSegs = activeSk.GetSketchSegments() as object[];
+                segCount = skSegs != null ? skSegs.Length : 0;
+
+                if (segCount == 0)
+                {
+                    doc.ClearSelection2(true);
+                    object[] loops = targetFace.GetLoops() as object[];
+                    if (loops != null)
+                    {
+                        foreach (object lo in loops)
+                        {
+                            ILoop2 loop = lo as ILoop2;
+                            if (loop == null || !loop.IsOuter()) continue;
+                            object[] edges = loop.GetEdges() as object[];
+                            if (edges != null)
+                            {
+                                for (int ei = 0; ei < edges.Length; ei++)
+                                {
+                                    IEntity ent = edges[ei] as IEntity;
+                                    if (ent != null) ent.Select4(ei > 0, null);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    doc.SketchManager.SketchUseEdge3(false, false);
+                    skSegs = activeSk.GetSketchSegments() as object[];
+                    segCount = skSegs != null ? skSegs.Length : 0;
+                }
+            }
+            finally
+            {
+                if (inSketch && doc.SketchManager.ActiveSketch != null)
+                {
+                    try { doc.SketchManager.InsertSketch(true); } catch { }
+                }
+                try { doc.ClearSelection2(true); } catch { }
+            }
+
+            IFeature sketchFeat = null;
+            IFeature fa = (IFeature)doc.FirstFeature();
+            while (fa != null)
+            {
+                if (!featsBeforeSketch.Contains(fa) &&
+                    string.Equals(fa.GetTypeName2(), "ProfileFeature", StringComparison.OrdinalIgnoreCase))
+                {
+                    sketchFeat = fa;
+                }
+                fa = (IFeature)fa.GetNextFeature();
+            }
+
+            if (sketchFeat == null || segCount == 0)
+            {
+                throw new InvalidOperationException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Convert Entities ile yuzey konturu olusturulamadi (filter='{0}', segCount={1}).",
+                    featureNameFilter ?? "", segCount));
+            }
+
+            if (!string.IsNullOrWhiteSpace(sketchName))
+            {
+                try { sketchFeat.Name = sketchName.Trim(); } catch { }
+            }
+
+            // Try extrude with Merge=true, UseFeatScope=true, UseAutoSelect=false scoped ONLY to main body
+            double depthM = MmToMeters(depthMm);
+            bool usedReverse = false;
+            bool directionFlipped = false;
+            IFeature extrudeFeat = null;
+            double mainVolAfterMm3 = mainVolBeforeMm3;
+            double deltaVolMm3 = 0.0;
+
+            IFeatureManager fm;
+            IModelView mv;
+            FreezeViewportAndTree(doc, out fm, out mv);
+            try
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    ThrowIfCancelled();
+                    bool revDir = (attempt == 1);
+                    usedReverse = revDir;
+
+                    IBody2 scopeBody = FindSolidBodyByScope(part, targetBodyScope);
+                    if (scopeBody == null) throw new InvalidOperationException("Ana govde ekstrüzyon oncesi bulunamadi.");
+
+                    doc.ClearSelection2(true);
+                    if (!sketchFeat.Select2(false, 0))
+                    {
+                        throw new InvalidOperationException("Convert Entities cizimi secilemedi: " + sketchFeat.Name);
+                    }
+
+                    ISelectionMgr sm = (ISelectionMgr)doc.SelectionManager;
+                    SelectData sd8 = (SelectData)sm.CreateSelectData();
+                    if (sd8 != null) sd8.Mark = 8;
+                    scopeBody.Select2(true, sd8);
+
+                    extrudeFeat = doc.FeatureManager.FeatureExtrusion3(
+                        true,               // Sd
+                        false,              // Flip
+                        revDir,             // Dir
+                        (int)swEndConditions_e.swEndCondBlind,
+                        0,
+                        depthM,
+                        0.0,
+                        false, false, false, false,
+                        0.0, 0.0,
+                        false, false, false, false,
+                        true,               // Merge = True
+                        true,               // UseFeatScope = True
+                        false,              // UseAutoSelect = False (ONLY selected main body!)
+                        (int)swStartConditions_e.swStartSketchPlane,
+                        0.0,
+                        false);
+
+                    doc.ClearSelection2(true);
+
+                    if (extrudeFeat != null)
+                    {
+                        IBody2 scopeBodyCheck = FindSolidBodyByScope(part, targetBodyScope);
+                        EnsureExtrudeBodyScope(doc, extrudeFeat, scopeBodyCheck);
+                        doc.ForceRebuild3(false);
+
+                        IBody2 mainAfter = FindSolidBodyByScope(part, "largest");
+                        mainVolAfterMm3 = GetBodyVolumeMm3(mainAfter);
+                        deltaVolMm3 = mainVolAfterMm3 - mainVolBeforeMm3;
+
+                        if (!ensurePositiveVolumeDelta || deltaVolMm3 >= expectedDeltaVolMm3 * 0.5)
+                        {
+                            break;
+                        }
+
+                        Logger.Info(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "ExtrudeFaceConvertEntities({0}): attempt {1} deltaVol={2:F1} mm3 < expected {3:F1} mm3 -> flipping direction.",
+                            featureNameFilter ?? "", attempt, deltaVolMm3, expectedDeltaVolMm3));
+
+                        doc.ClearSelection2(true);
+                        extrudeFeat.Select2(false, 0);
+                        doc.Extension.DeleteSelection2(0); // opts=0 keeps absorbed sketch!
+                        doc.ClearSelection2(true);
+                        doc.ForceRebuild3(false);
+                        extrudeFeat = null;
+                        directionFlipped = true;
+                    }
+                    else
+                    {
+                        directionFlipped = true;
+                    }
+                }
+            }
+            finally
+            {
+                RestoreViewportAndTree(fm, mv);
+            }
+
+            if (extrudeFeat == null)
+            {
+                throw new InvalidOperationException("Boss-Extrude olusturulamadi (filter='" + (featureNameFilter ?? "") + "').");
+            }
+
+            if (ensurePositiveVolumeDelta && deltaVolMm3 <= 0.0)
+            {
+                throw new InvalidOperationException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Ekstruzyon her iki yonde de pozitif hacim artisi saglamadi (filter='{0}', deltaVol={1:F2} mm3).",
+                    featureNameFilter ?? "", deltaVolMm3));
+            }
+
+            if (!string.IsNullOrWhiteSpace(featureName))
+            {
+                try { extrudeFeat.Name = featureName.Trim(); } catch { }
+            }
+            Logger.Info("ExtrudeFaceConvertEntities finished in " + sw.ElapsedMilliseconds + " ms: feat=" + extrudeFeat.Name);
+
+            // Verify body count & glass body invariance
+            object[] allBodiesAfter = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            int solidCountAfter = allBodiesAfter != null ? allBodiesAfter.Length : 0;
+            IBody2 mainFinal = FindSolidBodyByScope(part, "largest");
+            mainVolAfterMm3 = GetBodyVolumeMm3(mainFinal);
+            deltaVolMm3 = mainVolAfterMm3 - mainVolBeforeMm3;
+
+            double maxOtherVolDiffMm3 = 0.0;
+            if (allBodiesAfter != null)
+            {
+                foreach (object o in allBodiesAfter)
+                {
+                    IBody2 b = o as IBody2;
+                    if (b == null || string.Equals(b.Name, mainFinal.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                    double vNow = GetBodyVolumeMm3(b);
+                    if (otherBodiesBefore.ContainsKey(b.Name))
+                    {
+                        double diff = Math.Abs(vNow - otherBodiesBefore[b.Name]);
+                        if (diff > maxOtherVolDiffMm3) maxOtherVolDiffMm3 = diff;
+                    }
+                }
+            }
+
+            bool isWarn = false;
+            int featErr = extrudeFeat.GetErrorCode2(out isWarn);
+            int scopeCount = -1;
+            bool scopeFlag = false;
+            bool autoSelectFlag = true;
+            try
+            {
+                IExtrudeFeatureData2 dChk = extrudeFeat.GetDefinition() as IExtrudeFeatureData2;
+                if (dChk != null && dChk.AccessSelections(doc, null))
+                {
+                    scopeFlag = dChk.FeatureScope;
+                    autoSelectFlag = dChk.AutoSelect;
+                    scopeCount = dChk.GetFeatureScopeBodiesCount();
+                    dChk.ReleaseSelectionAccess();
+                }
+            }
+            catch { }
+
+            return new Dictionary<string, object>
+            {
+                { "success", featErr == 0 && solidCountAfter == solidCountBefore && deltaVolMm3 > 0.0 && maxOtherVolDiffMm3 < 0.1 },
+                { "feature_name", extrudeFeat.Name },
+                { "sketch_name", sketchFeat.Name },
+                { "converted_segment_count", segCount },
+                { "source_feature_filter", featureNameFilter ?? "" },
+                { "source_face_area_mm2", Math.Round(faceAreaMm2, 3) },
+                { "source_face_normal", faceInfo["normal"] },
+                { "depth_mm", depthMm },
+                { "reverse_direction_used", usedReverse },
+                { "direction_flipped", directionFlipped },
+                { "main_body_vol_before_mm3", Math.Round(mainVolBeforeMm3, 2) },
+                { "main_body_vol_after_mm3", Math.Round(mainVolAfterMm3, 2) },
+                { "delta_vol_mm3", Math.Round(deltaVolMm3, 2) },
+                { "expected_delta_vol_mm3", Math.Round(expectedDeltaVolMm3, 2) },
+                { "delta_vol_ratio", expectedDeltaVolMm3 > 0 ? Math.Round(deltaVolMm3 / expectedDeltaVolMm3, 4) : 0.0 },
+                { "solid_body_count_before", solidCountBefore },
+                { "solid_body_count_after", solidCountAfter },
+                { "max_other_body_vol_diff_mm3", Math.Round(maxOtherVolDiffMm3, 4) },
+                { "feature_scope", scopeFlag },
+                { "auto_select", autoSelectFlag },
+                { "feature_scope_body_count", scopeCount },
+                { "feature_error_code", featErr },
+                { "feature_is_warning", isWarn }
+            };
+        }
+
+        // 7b16c. Delete Face -> Delete and Patch (swFaceDelete_Patch) on selected faces of main solid body
+        public Dictionary<string, object> DeleteFacePatch(
+            List<int> faceIndices,
+            string featureNameFilter,
+            string targetBodyScope,
+            int option,
+            string newFeatureName)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            Logger.Info("DeleteFacePatch called (filter=" + (featureNameFilter ?? "") + ", option=" + option + ").");
+            CadHudOverlay.UpdateStatus("ÇİZİYOR", "Yüzey silme/yama (Delete Face) uygulanıyor...", featureNameFilter ?? "Seçili yüzeyler", 75);
+
+            IPartDoc part = (IPartDoc)doc;
+            IBody2 mainBody = FindSolidBodyByScope(part, targetBodyScope);
+            if (mainBody == null) throw new InvalidOperationException("Hedef kati govde bulunamadi.");
+
+            object[] rawFaces = mainBody.GetFaces() as object[];
+            if (rawFaces == null || rawFaces.Length == 0) throw new InvalidOperationException("Govdede yuzey yok.");
+
+            double volBeforeMm3 = GetBodyVolumeMm3(mainBody);
+            int facesBefore = rawFaces.Length;
+
+            var toSelect = new List<IFace2>();
+            if (faceIndices != null && faceIndices.Count > 0)
+            {
+                foreach (int idx in faceIndices)
+                {
+                    if (idx >= 0 && idx < rawFaces.Length)
+                    {
+                        IFace2 f = rawFaces[idx] as IFace2;
+                        if (f != null) toSelect.Add(f);
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(featureNameFilter))
+            {
+                for (int i = 0; i < rawFaces.Length; i++)
+                {
+                    IFace2 f = rawFaces[i] as IFace2;
+                    if (f == null) continue;
+                    string fn = "";
+                    try { IFeature ff = f.GetFeature() as IFeature; if (ff != null) fn = ff.Name ?? ""; } catch { }
+                    if (fn.IndexOf(featureNameFilter.Trim(), StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        toSelect.Add(f);
+                    }
+                }
+            }
+
+            if (toSelect.Count == 0)
+            {
+                throw new InvalidOperationException("DeleteFacePatch icin secilecek yuzey bulunamadi.");
+            }
+
+            var featsBefore = new HashSet<IFeature>();
+            IFeature fw = (IFeature)doc.FirstFeature();
+            while (fw != null) { featsBefore.Add(fw); fw = (IFeature)fw.GetNextFeature(); }
+
+            bool ok = false;
+            IFeatureManager fm;
+            IModelView mv;
+            FreezeViewportAndTree(doc, out fm, out mv);
+            try
+            {
+                doc.ClearSelection2(true);
+                for (int i = 0; i < toSelect.Count; i++)
+                {
+                    ((IEntity)toSelect[i]).Select4(i > 0, null);
+                }
+
+                ok = doc.Extension.InsertDeleteFace(option);
+                if (!ok)
+                {
+                    doc.ClearSelection2(true);
+                    for (int i = 0; i < toSelect.Count; i++)
+                    {
+                        ((IEntity)toSelect[i]).Select4(i > 0, null);
+                    }
+                    ok = doc.InsertDeleteFace2(option);
+                }
+                doc.ClearSelection2(true);
+                doc.ForceRebuild3(false);
+            }
+            finally
+            {
+                RestoreViewportAndTree(fm, mv);
+            }
+            Logger.Info("DeleteFacePatch finished in " + sw.ElapsedMilliseconds + " ms (api_returned=" + ok + ").");
+
+            IFeature newFeat = null;
+            IFeature fa = (IFeature)doc.FirstFeature();
+            while (fa != null)
+            {
+                if (!featsBefore.Contains(fa)) newFeat = fa;
+                fa = (IFeature)fa.GetNextFeature();
+            }
+
+            if (newFeat != null && !string.IsNullOrWhiteSpace(newFeatureName))
+            {
+                try { newFeat.Name = newFeatureName.Trim(); } catch { }
+            }
+
+            IBody2 mainAfter = FindSolidBodyByScope(part, "largest");
+            double volAfterMm3 = GetBodyVolumeMm3(mainAfter);
+            int facesAfter = mainAfter != null ? mainAfter.GetFaceCount() : 0;
+            object[] solidsAfter = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] sheetsAfter = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+
+            bool isWarn = false;
+            int errCode = newFeat != null ? newFeat.GetErrorCode2(out isWarn) : -1;
+
+            return new Dictionary<string, object>
+            {
+                { "success", ok && newFeat != null && errCode == 0 && (sheetsAfter == null || sheetsAfter.Length == 0) },
+                { "api_returned", ok },
+                { "feature_name", newFeat != null ? newFeat.Name : "" },
+                { "feature_type", newFeat != null ? newFeat.GetTypeName2() : "" },
+                { "selected_face_count", toSelect.Count },
+                { "faces_before", facesBefore },
+                { "faces_after", facesAfter },
+                { "vol_before_mm3", Math.Round(volBeforeMm3, 2) },
+                { "vol_after_mm3", Math.Round(volAfterMm3, 2) },
+                { "delta_vol_mm3", Math.Round(volAfterMm3 - volBeforeMm3, 2) },
+                { "solid_body_count", solidsAfter != null ? solidsAfter.Length : 0 },
+                { "surface_body_count", sheetsAfter != null ? sheetsAfter.Length : 0 },
+                { "feature_error_code", errCode },
+                { "feature_is_warning", isWarn }
+            };
+        }
+
+        // 7b17. General-purpose read-only CAD B-Rep, tree, contact, split-line flushness, mesh-enemy, and optional STEP AP214 round-trip audit
+        public Dictionary<string, object> AuditCadModel(
+            string stepFilePath = null,
+            bool includeCheck3 = true,
+            bool includeMeshEnemies = true,
+            List<string> splitFeatureNames = null,
+            string primaryBodyName = null,
+            List<string> contactBodyNames = null,
+            double bboxToleranceMm = 0.05)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            double tolMm = (bboxToleranceMm > 0.0 && !double.IsNaN(bboxToleranceMm) && !double.IsInfinity(bboxToleranceMm))
+                ? bboxToleranceMm
+                : 0.05;
+
+            ISldWorks app;
+            IModelDoc2 doc = GetActiveDocChecked(out app, (int)swDocumentTypes_e.swDocPART);
+            if (doc.SketchManager.ActiveSketch != null)
+            {
+                doc.SketchManager.InsertSketch(true);
+            }
+            string origTitle = doc.GetTitle();
+            string origPath = doc.GetPathName();
+
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "AuditCadModel called: doc={0}, includeCheck3={1}, includeMesh={2}, step={3}",
+                origTitle ?? "", includeCheck3, includeMeshEnemies, stepFilePath ?? ""));
+            CadHudOverlay.UpdateStatus(
+                "DOĞRULANIYOR",
+                "Kapsamlı B-Rep / CAD denetimi çalışıyor...",
+                string.IsNullOrWhiteSpace(stepFilePath) ? "Çok gövdeli B-Rep + Check3 denetimi" : "B-Rep + STEP AP214 roundtrip testi",
+                65);
+
+            IPartDoc part = (IPartDoc)doc;
+            object[] solidBodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            object[] sheetBodies = part.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+            int solidCount = solidBodies != null ? solidBodies.Length : 0;
+            int surfaceCount = sheetBodies != null ? sheetBodies.Length : 0;
+
+            IBody2 primaryBody = null;
+            IBody2 largestBody = null;
+            int maxFaces = -1;
+            var allSolids = new List<IBody2>();
+            if (solidBodies != null)
+            {
+                foreach (object sb in solidBodies)
+                {
+                    IBody2 b = sb as IBody2;
+                    if (b == null) continue;
+                    allSolids.Add(b);
+                    if (!string.IsNullOrWhiteSpace(primaryBodyName) &&
+                        string.Equals(b.Name ?? "", primaryBodyName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        primaryBody = b;
+                    }
+                    int fc = b.GetFaceCount();
+                    if (fc > maxFaces)
+                    {
+                        maxFaces = fc;
+                        largestBody = b;
+                    }
+                }
+            }
+            if (primaryBody == null) primaryBody = largestBody;
+            if (primaryBody == null) throw new InvalidOperationException("Aktif parcada ana kati govde bulunamadi.");
+
+            var primaryFaces = new List<IFace2>();
+            var primaryFaceInfos = new List<Dictionary<string, object>>();
+            bool needSplitFaceScan = splitFeatureNames != null && splitFeatureNames.Count > 0;
+            if (needSplitFaceScan)
+            {
+                object[] rawPrimaryFaces = primaryBody.GetFaces() as object[];
+                if (rawPrimaryFaces != null)
+                {
+                    for (int i = 0; i < rawPrimaryFaces.Length; i++)
+                    {
+                        if ((i & 63) == 0) ThrowIfCancelled();
+                        IFace2 f = rawPrimaryFaces[i] as IFace2;
+                        if (f == null) continue;
+                        primaryFaces.Add(f);
+                        primaryFaceInfos.Add(BuildFaceInspectionDict(f, i, false, false));
+                    }
+                }
+            }
+
+            // =========================================================================
+            // MULTI-BODY CONTACT & OVERLAP CHECK (against primaryBody)
+            // =========================================================================
+            var secondaryBodies = new List<IBody2>();
+            var missingContactBodies = new List<string>();
+            if (contactBodyNames != null && contactBodyNames.Count > 0)
+            {
+                foreach (string reqName in contactBodyNames)
+                {
+                    if (string.IsNullOrWhiteSpace(reqName)) continue;
+                    IBody2 found = null;
+                    foreach (IBody2 b in allSolids)
+                    {
+                        if (string.Equals(b.Name ?? "", reqName.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = b;
+                            break;
+                        }
+                    }
+                    if (found != null) secondaryBodies.Add(found);
+                    else missingContactBodies.Add(reqName.Trim());
+                }
+            }
+            else
+            {
+                foreach (IBody2 b in allSolids)
+                {
+                    if (!object.ReferenceEquals(b, primaryBody))
+                    {
+                        secondaryBodies.Add(b);
+                    }
+                }
+            }
+
+            var contactChecks = new List<Dictionary<string, object>>();
+            bool allContactsClean = (missingContactBodies.Count == 0);
+            foreach (string mb in missingContactBodies)
+            {
+                contactChecks.Add(new Dictionary<string, object>
+                {
+                    { "body_name", mb },
+                    { "found", false },
+                    { "pass", false },
+                    { "error", "Hedef ikincil govde bulunamadi." }
+                });
+            }
+
+            foreach (IBody2 secBody in secondaryBodies)
+            {
+                ThrowIfCancelled();
+                double sVolMm3 = 0.0, sAreaMm2 = 0.0;
+                try
+                {
+                    double[] mp = secBody.GetMassProperties(0.0) as double[];
+                    if (mp != null && mp.Length >= 5)
+                    {
+                        sVolMm3 = Math.Round(mp[3] * 1e9, 2);
+                        sAreaMm2 = Math.Round(mp[4] * 1e6, 2);
+                    }
+                }
+                catch { }
+
+                int opErr;
+                double overlapMm3 = ComputeBodyOverlapVolumeMm3(primaryBody, secBody, out opErr);
+                double bodyClosestMm = -1.0;
+                double[] ptPrimary = null, ptSec = null;
+                try
+                {
+                    object pa = null, pb = null;
+                    double dm = doc.ClosestDistance(primaryBody, secBody, out pa, out pb);
+                    bodyClosestMm = Math.Round(MetersToMm(dm), 6);
+                    double[] arrA = pa as double[];
+                    double[] arrB = pb as double[];
+                    if (arrA != null && arrA.Length >= 3) ptPrimary = new double[] { Math.Round(MetersToMm(arrA[0]), 4), Math.Round(MetersToMm(arrA[1]), 4), Math.Round(MetersToMm(arrA[2]), 4) };
+                    if (arrB != null && arrB.Length >= 3) ptSec = new double[] { Math.Round(MetersToMm(arrB[0]), 4), Math.Round(MetersToMm(arrB[1]), 4), Math.Round(MetersToMm(arrB[2]), 4) };
+                }
+                catch { }
+
+                bool cPass = (overlapMm3 <= 0.01) && (bodyClosestMm >= 0.0);
+                if (!cPass) allContactsClean = false;
+
+                contactChecks.Add(new Dictionary<string, object>
+                {
+                    { "body_name", secBody.Name },
+                    { "found", true },
+                    { "volume_mm3", sVolMm3 },
+                    { "surface_area_mm2", sAreaMm2 },
+                    { "closest_distance_to_primary_mm", bodyClosestMm },
+                    { "closest_pt_primary_mm", ptPrimary },
+                    { "closest_pt_secondary_mm", ptSec },
+                    { "overlap_with_primary_mm3", overlapMm3 },
+                    { "overlap_op_err", opErr },
+                    { "pass", cPass }
+                });
+            }
+
+            // =========================================================================
+            // OPTIONAL SPLIT-LINE PLANARITY / FLUSHNESS CHECK (user-supplied feature names)
+            // =========================================================================
+            var splitFeatureChecks = new List<Dictionary<string, object>>();
+            bool allSplitFeaturesPass = true;
+            if (splitFeatureNames != null && splitFeatureNames.Count > 0)
+            {
+                foreach (string splitName in splitFeatureNames)
+                {
+                    if (string.IsNullOrWhiteSpace(splitName)) continue;
+                    ThrowIfCancelled();
+                    string vn = splitName.Trim();
+                    IFace2 splitFace = null;
+                    Dictionary<string, object> splitInfo = null;
+                    double smallestArea = double.MaxValue;
+                    int matchingFaceCount = 0;
+
+                    for (int i = 0; i < primaryFaces.Count; i++)
+                    {
+                        string fn = Convert.ToString(primaryFaceInfos[i]["feature_name"]);
+                        if (!string.Equals(fn, vn, StringComparison.OrdinalIgnoreCase)) continue;
+                        matchingFaceCount++;
+                        double ar = Convert.ToDouble(primaryFaceInfos[i]["area_mm2"], CultureInfo.InvariantCulture);
+                        if (ar < smallestArea)
+                        {
+                            smallestArea = ar;
+                            splitFace = primaryFaces[i];
+                            splitInfo = primaryFaceInfos[i];
+                        }
+                    }
+
+                    if (splitFace == null)
+                    {
+                        allSplitFeaturesPass = false;
+                        splitFeatureChecks.Add(new Dictionary<string, object>
+                        {
+                            { "feature_name", vn },
+                            { "found", false },
+                            { "pass", false }
+                        });
+                        continue;
+                    }
+
+                    string st = Convert.ToString(splitInfo["surface_type"]);
+                    double[] vNorm = splitInfo["normal"] as double[];
+                    double[] vCenter = splitInfo["center_mm"] as double[];
+                    double maxPlaneDevMm = 0.0;
+                    if (st == "Plane" && vNorm != null && vCenter != null)
+                    {
+                        float[] tris = splitFace.GetTessTriangles(true) as float[];
+                        if (tris != null)
+                        {
+                            for (int vi = 0; vi < tris.Length / 3; vi++)
+                            {
+                                double dx = tris[vi * 3] * 1000.0 - vCenter[0];
+                                double dy = tris[vi * 3 + 1] * 1000.0 - vCenter[1];
+                                double dz = tris[vi * 3 + 2] * 1000.0 - vCenter[2];
+                                double dev = Math.Abs(dx * vNorm[0] + dy * vNorm[1] + dz * vNorm[2]);
+                                if (dev > maxPlaneDevMm) maxPlaneDevMm = dev;
+                            }
+                        }
+                    }
+
+                    double minEdgeMm = double.MaxValue;
+                    try
+                    {
+                        object[] sEdges = splitFace.GetEdges() as object[];
+                        if (sEdges != null)
+                        {
+                            foreach (object eo in sEdges)
+                            {
+                                IEdge ed = eo as IEdge;
+                                if (ed == null) continue;
+                                double el = ComputeEdgeLengthMm(ed);
+                                if (el > 0.0 && el < minEdgeMm) minEdgeMm = el;
+                            }
+                        }
+                    }
+                    catch { }
+
+                    bool fPass = (st == "BSplineSurface") || (maxPlaneDevMm < 0.01);
+                    if (!fPass) allSplitFeaturesPass = false;
+
+                    splitFeatureChecks.Add(new Dictionary<string, object>
+                    {
+                        { "feature_name", vn },
+                        { "found", true },
+                        { "surface_type", st },
+                        { "smallest_face_area_mm2", smallestArea },
+                        { "matching_face_count", matchingFaceCount },
+                        { "min_edge_mm", minEdgeMm < 1e9 ? Math.Round(minEdgeMm, 4) : -1.0 },
+                        { "max_out_of_plane_mm", Math.Round(maxPlaneDevMm, 6) },
+                        { "bbox_min_mm", splitInfo["bbox_min_mm"] },
+                        { "bbox_max_mm", splitInfo["bbox_max_mm"] },
+                        { "normal", vNorm },
+                        { "pass", fPass }
+                    });
+                }
+            }
+
+            // =========================================================================
+            // OPTIONAL STEP AP214 ROUND-TRIP TEST (runs when stepFilePath is supplied)
+            // =========================================================================
+            var stepRoundtrip = new Dictionary<string, object>();
+            bool stepPass = true;
+            if (!string.IsNullOrWhiteSpace(stepFilePath))
+            {
+                string resolvedStep = stepFilePath.Trim();
+                if (!Path.IsPathRooted(resolvedStep))
+                {
+                    resolvedStep = Path.Combine(_defaultOutputDir, resolvedStep);
+                }
+
+                if (!File.Exists(resolvedStep))
+                {
+                    stepPass = false;
+                    stepRoundtrip["checked"] = true;
+                    stepRoundtrip["pass"] = false;
+                    stepRoundtrip["error"] = "STEP dosyasi bulunamadi: " + resolvedStep;
+                }
+                else
+                {
+                    var nativeBodiesSnap = new List<Dictionary<string, object>>();
+                    double nMinX = double.MaxValue, nMinY = double.MaxValue, nMinZ = double.MaxValue;
+                    double nMaxX = double.MinValue, nMaxY = double.MinValue, nMaxZ = double.MinValue;
+                    foreach (IBody2 b in allSolids)
+                    {
+                        ThrowIfCancelled();
+                        double[] bMin, bMax;
+                        GetExactBodyExtremesMm(b, out bMin, out bMax);
+                        double[] mp = b.GetMassProperties(0.0) as double[];
+                        if (bMin != null && bMax != null)
+                        {
+                            if (bMin[0] < nMinX) nMinX = bMin[0]; if (bMin[1] < nMinY) nMinY = bMin[1]; if (bMin[2] < nMinZ) nMinZ = bMin[2];
+                            if (bMax[0] > nMaxX) nMaxX = bMax[0]; if (bMax[1] > nMaxY) nMaxY = bMax[1]; if (bMax[2] > nMaxZ) nMaxZ = bMax[2];
+                        }
+                        nativeBodiesSnap.Add(new Dictionary<string, object>
+                        {
+                            { "name", b.Name ?? "" },
+                            { "volume_mm3", mp != null && mp.Length >= 4 ? Math.Round(mp[3] * 1e9, 2) : 0.0 },
+                            { "exact_bbox_min_mm", bMin },
+                            { "exact_bbox_max_mm", bMax }
+                        });
+                    }
+
+                    stepRoundtrip["checked"] = true;
+                    stepRoundtrip["step_path"] = resolvedStep;
+                    IModelDoc2 impDoc = null;
+                    string impTitle = null;
+                    try
+                    {
+                        object impData = app.GetImportFileData(resolvedStep);
+                        int impErr = 0;
+                        impDoc = app.LoadFile4(resolvedStep, "r", impData, ref impErr) as IModelDoc2;
+                        stepRoundtrip["loadfile4_error_code"] = impErr;
+                        if (impDoc == null)
+                        {
+                            stepPass = false;
+                            stepRoundtrip["pass"] = false;
+                            stepRoundtrip["error"] = "STEP dosyasi SolidWorks LoadFile4 ile acilamadi.";
+                        }
+                        else
+                        {
+                            impTitle = impDoc.GetTitle();
+                            int docType = impDoc.GetType();
+                            stepRoundtrip["imported_title"] = impTitle;
+                            stepRoundtrip["imported_doc_type"] = docType == (int)swDocumentTypes_e.swDocPART ? "Part" : (docType == (int)swDocumentTypes_e.swDocASSEMBLY ? "Assembly" : "Other_" + docType);
+
+                            var impBodiesList = new List<Dictionary<string, object>>();
+                            int impSolidCount = 0;
+                            int impSurfCount = 0;
+                            int impTotalCheck3 = 0;
+                            double iMinX = double.MaxValue, iMinY = double.MaxValue, iMinZ = double.MaxValue;
+                            double iMaxX = double.MinValue, iMaxY = double.MinValue, iMaxZ = double.MinValue;
+
+                            if (docType == (int)swDocumentTypes_e.swDocPART)
+                            {
+                                IPartDoc impPart = (IPartDoc)impDoc;
+                                object[] iSolids = impPart.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+                                object[] iSheets = impPart.GetBodies2((int)swBodyType_e.swSheetBody, true) as object[];
+                                impSolidCount = iSolids != null ? iSolids.Length : 0;
+                                impSurfCount = iSheets != null ? iSheets.Length : 0;
+                                if (iSolids != null)
+                                {
+                                    foreach (object sb in iSolids)
+                                    {
+                                        ThrowIfCancelled();
+                                        IBody2 b = sb as IBody2;
+                                        if (b == null) continue;
+                                        int ivF = 0, ivE = 0, opE = 0;
+                                        int c3 = includeCheck3 ? CountBodyCheck3Faults(b, out ivF, out ivE, out opE) : 0;
+                                        impTotalCheck3 += c3;
+                                        double[] bMin, bMax;
+                                        GetExactBodyExtremesMm(b, out bMin, out bMax);
+                                        double[] mp = b.GetMassProperties(0.0) as double[];
+                                        if (bMin != null && bMax != null)
+                                        {
+                                            if (bMin[0] < iMinX) iMinX = bMin[0]; if (bMin[1] < iMinY) iMinY = bMin[1]; if (bMin[2] < iMinZ) iMinZ = bMin[2];
+                                            if (bMax[0] > iMaxX) iMaxX = bMax[0]; if (bMax[1] > iMaxY) iMaxY = bMax[1]; if (bMax[2] > iMaxZ) iMaxZ = bMax[2];
+                                        }
+                                        impBodiesList.Add(new Dictionary<string, object>
+                                        {
+                                            { "name", b.Name ?? "" },
+                                            { "face_count", b.GetFaceCount() },
+                                            { "edge_count", b.GetEdgeCount() },
+                                            { "volume_mm3", mp != null && mp.Length >= 4 ? Math.Round(mp[3] * 1e9, 2) : 0.0 },
+                                            { "surface_area_mm2", mp != null && mp.Length >= 5 ? Math.Round(mp[4] * 1e6, 2) : 0.0 },
+                                            { "check3_fault_count", c3 },
+                                            { "invalid_faces", ivF },
+                                            { "invalid_edges", ivE },
+                                            { "open_edges", opE },
+                                            { "exact_bbox_min_mm", bMin },
+                                            { "exact_bbox_max_mm", bMax }
+                                        });
+                                    }
+                                }
+                            }
+
+                            var perBodyDeltas = new List<Dictionary<string, object>>();
+                            var usedImpIndices = new HashSet<int>();
+                            double maxPerBodyBboxDeltaMm = 0.0;
+                            foreach (var nb in nativeBodiesSnap)
+                            {
+                                string nName = Convert.ToString(nb["name"]);
+                                double[] nbMin = nb["exact_bbox_min_mm"] as double[];
+                                double[] nbMax = nb["exact_bbox_max_mm"] as double[];
+                                double nVol = Convert.ToDouble(nb["volume_mm3"], CultureInfo.InvariantCulture);
+
+                                int matchedIdx = -1;
+                                for (int idx = 0; idx < impBodiesList.Count; idx++)
+                                {
+                                    if (usedImpIndices.Contains(idx)) continue;
+                                    string iName = Convert.ToString(impBodiesList[idx]["name"]);
+                                    if (string.Equals(iName, nName, StringComparison.OrdinalIgnoreCase) ||
+                                        iName.StartsWith(nName + "[", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        matchedIdx = idx;
+                                        break;
+                                    }
+                                }
+                                if (matchedIdx >= 0)
+                                {
+                                    usedImpIndices.Add(matchedIdx);
+                                    var matched = impBodiesList[matchedIdx];
+                                    double[] ibMin = matched["exact_bbox_min_mm"] as double[];
+                                    double[] ibMax = matched["exact_bbox_max_mm"] as double[];
+                                    double iVol = Convert.ToDouble(matched["volume_mm3"], CultureInfo.InvariantCulture);
+                                    double md = 0.0;
+                                    if (nbMin != null && nbMax != null && ibMin != null && ibMax != null)
+                                    {
+                                        for (int k = 0; k < 3; k++)
+                                        {
+                                            md = Math.Max(md, Math.Abs(ibMin[k] - nbMin[k]));
+                                            md = Math.Max(md, Math.Abs(ibMax[k] - nbMax[k]));
+                                        }
+                                    }
+                                    md = Math.Round(md, 4);
+                                    if (md > maxPerBodyBboxDeltaMm) maxPerBodyBboxDeltaMm = md;
+                                    double volDiffPct = nVol > 0 ? Math.Round(Math.Abs(iVol - nVol) / nVol * 100.0, 5) : 0.0;
+                                    perBodyDeltas.Add(new Dictionary<string, object>
+                                    {
+                                        { "native_name", nName },
+                                        { "imported_name", matched["name"] },
+                                        { "exact_bbox_max_delta_mm", md },
+                                        { "native_volume_mm3", nVol },
+                                        { "imported_volume_mm3", iVol },
+                                        { "volume_diff_pct", volDiffPct }
+                                    });
+                                }
+                            }
+
+                            double[] natMin = new double[] { Math.Round(nMinX, 4), Math.Round(nMinY, 4), Math.Round(nMinZ, 4) };
+                            double[] natMax = new double[] { Math.Round(nMaxX, 4), Math.Round(nMaxY, 4), Math.Round(nMaxZ, 4) };
+                            double[] impMin = new double[] { Math.Round(iMinX, 4), Math.Round(iMinY, 4), Math.Round(iMinZ, 4) };
+                            double[] impMax = new double[] { Math.Round(iMaxX, 4), Math.Round(iMaxY, 4), Math.Round(iMaxZ, 4) };
+                            double maxBboxDeltaMm = 0.0;
+                            if (nativeBodiesSnap.Count > 0 && impBodiesList.Count > 0)
+                            {
+                                for (int k = 0; k < 3; k++)
+                                {
+                                    maxBboxDeltaMm = Math.Max(maxBboxDeltaMm, Math.Abs(impMin[k] - natMin[k]));
+                                    maxBboxDeltaMm = Math.Max(maxBboxDeltaMm, Math.Abs(impMax[k] - natMax[k]));
+                                }
+                            }
+                            maxBboxDeltaMm = Math.Round(maxBboxDeltaMm, 4);
+
+                            stepPass = (impSolidCount == solidCount) && (impSurfCount == surfaceCount)
+                                && (!includeCheck3 || impTotalCheck3 == 0)
+                                && (maxBboxDeltaMm < tolMm) && (maxPerBodyBboxDeltaMm < tolMm);
+
+                            stepRoundtrip["imported_solid_body_count"] = impSolidCount;
+                            stepRoundtrip["imported_surface_body_count"] = impSurfCount;
+                            stepRoundtrip["imported_total_check3_faults"] = impTotalCheck3;
+                            stepRoundtrip["native_exact_global_bbox_min_mm"] = natMin;
+                            stepRoundtrip["native_exact_global_bbox_max_mm"] = natMax;
+                            stepRoundtrip["imported_exact_global_bbox_min_mm"] = impMin;
+                            stepRoundtrip["imported_exact_global_bbox_max_mm"] = impMax;
+                            stepRoundtrip["global_exact_bbox_max_delta_mm"] = maxBboxDeltaMm;
+                            stepRoundtrip["per_body_exact_bbox_max_delta_mm"] = maxPerBodyBboxDeltaMm;
+                            stepRoundtrip["per_body_comparison"] = perBodyDeltas;
+                            stepRoundtrip["imported_bodies"] = impBodiesList;
+                            stepRoundtrip["pass"] = stepPass;
+                        }
+                    }
+                    finally
+                    {
+                        if (!string.IsNullOrEmpty(impTitle))
+                        {
+                            try { app.CloseDoc(impTitle); } catch { }
+                        }
+                        try
+                        {
+                            int actErr = 0;
+                            app.ActivateDoc3(origTitle, false, 0, ref actErr);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            else
+            {
+                stepRoundtrip["checked"] = false;
+                stepRoundtrip["skipped"] = true;
+            }
+
+            // =========================================================================
+            // FEATURE TREE HEALTH + PER-BODY B-REP CHECK3 + OPTIONAL MESH ENEMIES
+            // =========================================================================
+            var treeIssues = new List<Dictionary<string, object>>();
+            int treeFeatureCount = 0;
+            IFeature ftWalk = (IFeature)doc.FirstFeature();
+            while (ftWalk != null)
+            {
+                treeFeatureCount++;
+                try
+                {
+                    bool isWarn = false;
+                    int ec = ftWalk.GetErrorCode2(out isWarn);
+                    if (ec != 0)
+                    {
+                        treeIssues.Add(new Dictionary<string, object>
+                        {
+                            { "feature_name", ftWalk.Name },
+                            { "feature_type", ftWalk.GetTypeName2() },
+                            { "error_code", ec },
+                            { "is_warning", isWarn }
+                        });
+                    }
+                }
+                catch { }
+                ftWalk = (IFeature)ftWalk.GetNextFeature();
+            }
+
+            var perBodyDetailed = new List<Dictionary<string, object>>();
+            var allEdgesWithBody = new List<Dictionary<string, object>>();
+            var sliverFacesBelow50 = new List<Dictionary<string, object>>();
+            int totalCheck3Faults = 0;
+            int totalEdgesLt2 = 0, totalEdgesLt1 = 0;
+            double globalMinDihedral = 180.0;
+            var fNormCache = new Dictionary<long, FaceNormCache>();
+
+            foreach (IBody2 b in allSolids)
+            {
+                ThrowIfCancelled();
+                bool isPrimary = object.ReferenceEquals(b, primaryBody);
+                int ivF = 0, ivE = 0, opE = 0;
+                int c3 = includeCheck3 ? CountBodyCheck3Faults(b, out ivF, out ivE, out opE) : 0;
+                totalCheck3Faults += c3;
+                double[] bMin, bMax;
+                GetExactBodyExtremesMm(b, out bMin, out bMax);
+                double volM3 = 0.0, areaM2 = 0.0;
+                try
+                {
+                    double[] mp = b.GetMassProperties(0.0) as double[];
+                    if (mp != null && mp.Length >= 5) { volM3 = mp[3]; areaM2 = mp[4]; }
+                }
+                catch { }
+
+                int bLt2 = 0, bLt1 = 0;
+                if (includeMeshEnemies)
+                {
+                    object[] bEdges = b.GetEdges() as object[];
+                    if (bEdges != null)
+                    {
+                        for (int ei = 0; ei < bEdges.Length; ei++)
+                        {
+                            if ((ei & 127) == 0) ThrowIfCancelled();
+                            IEdge ed = bEdges[ei] as IEdge;
+                            if (ed == null) continue;
+                            double lenMm; double[] midM;
+                            ComputeEdgeLengthAndMidpointMm(ed, out lenMm, out midM);
+                            double[] midMm = midM != null
+                                ? new double[] { Math.Round(MetersToMm(midM[0]), 3), Math.Round(MetersToMm(midM[1]), 3), Math.Round(MetersToMm(midM[2]), 3) }
+                                : new double[] { 0, 0, 0 };
+                            if (lenMm < 2.0) { bLt2++; totalEdgesLt2++; }
+                            if (lenMm < 1.0) { bLt1++; totalEdgesLt1++; }
+                            allEdgesWithBody.Add(new Dictionary<string, object>
+                            {
+                                { "body_name", b.Name },
+                                { "len_mm", Math.Round(lenMm, 4) },
+                                { "mid_mm", midMm }
+                            });
+                            int adjCnt;
+                            double ang = ComputeEdgeInteriorAngleDegFast(ed, midM, fNormCache, out adjCnt);
+                            if (ang >= 0.0 && ang < globalMinDihedral) globalMinDihedral = ang;
+                        }
+                    }
+
+                    object[] bFaces = b.GetFaces() as object[];
+                    if (bFaces != null)
+                    {
+                        for (int fi = 0; fi < bFaces.Length; fi++)
+                        {
+                            if ((fi & 127) == 0) ThrowIfCancelled();
+                            IFace2 f = bFaces[fi] as IFace2;
+                            if (f == null) continue;
+                            double aMm2 = f.GetArea() * 1e6;
+                            if (aMm2 < 50.0)
+                            {
+                                string fn = "";
+                                try { IFeature ff = f.GetFeature() as IFeature; if (ff != null) fn = ff.Name ?? ""; } catch { }
+                                sliverFacesBelow50.Add(new Dictionary<string, object>
+                                {
+                                    { "body_name", b.Name },
+                                    { "face_index", fi },
+                                    { "feature_name", fn },
+                                    { "area_mm2", Math.Round(aMm2, 4) }
+                                });
+                            }
+                        }
+                    }
+                }
+
+                perBodyDetailed.Add(new Dictionary<string, object>
+                {
+                    { "name", b.Name },
+                    { "role", isPrimary ? "primary" : "secondary" },
+                    { "volume_m3", Math.Round(volM3, 7) },
+                    { "surface_area_m2", Math.Round(areaM2, 6) },
+                    { "surface_area_mm2", Math.Round(areaM2 * 1e6, 2) },
+                    { "face_count", b.GetFaceCount() },
+                    { "edge_count", b.GetEdgeCount() },
+                    { "bbox_mm", new Dictionary<string, object>
+                        {
+                            { "x_min", bMin != null ? bMin[0] : 0.0 }, { "x_max", bMax != null ? bMax[0] : 0.0 },
+                            { "y_min", bMin != null ? bMin[1] : 0.0 }, { "y_max", bMax != null ? bMax[1] : 0.0 },
+                            { "z_min", bMin != null ? bMin[2] : 0.0 }, { "z_max", bMax != null ? bMax[2] : 0.0 }
+                        }
+                    },
+                    { "check3", new Dictionary<string, object>
+                        {
+                            { "checked", includeCheck3 },
+                            { "invalid_faces", ivF },
+                            { "invalid_edges", ivE },
+                            { "open_surfaces", opE },
+                            { "total_faults", c3 }
+                        }
+                    },
+                    { "edges_below_2mm", bLt2 },
+                    { "edges_below_1mm", bLt1 }
+                });
+            }
+
+            allEdgesWithBody.Sort((a, b) => Convert.ToDouble(a["len_mm"], CultureInfo.InvariantCulture).CompareTo(Convert.ToDouble(b["len_mm"], CultureInfo.InvariantCulture)));
+            var shortest10 = allEdgesWithBody.Count > 10 ? allEdgesWithBody.GetRange(0, 10) : allEdgesWithBody;
+
+            bool overallPass = (treeIssues.Count == 0) && (totalCheck3Faults == 0) && allContactsClean && allSplitFeaturesPass && stepPass;
+            Logger.Info(string.Format(
+                CultureInfo.InvariantCulture,
+                "AuditCadModel finished in {0} ms: pass={1}, solids={2}, faults={3}",
+                sw.ElapsedMilliseconds, overallPass, solidCount, totalCheck3Faults));
+
+            return new Dictionary<string, object>
+            {
+                { "success", overallPass },
+                { "status", overallPass ? "Basarili" : "Sorunlu" },
+                { "audited_document", origTitle },
+                { "audited_path", origPath },
+                { "primary_body_name", primaryBody.Name },
+                { "solid_body_count", solidCount },
+                { "surface_body_count", surfaceCount },
+                { "tree_feature_count", treeFeatureCount },
+                { "tree_errors_and_warnings", treeIssues },
+                { "total_check3_faults", totalCheck3Faults },
+                { "bodies_detailed", perBodyDetailed },
+                { "contact_checks_pass", allContactsClean },
+                { "contact_checks", contactChecks },
+                { "split_feature_checks_pass", allSplitFeaturesPass },
+                { "split_feature_checks", splitFeatureChecks },
+                { "mesh_enemies", new Dictionary<string, object>
+                    {
+                        { "checked", includeMeshEnemies },
+                        { "total_edges_below_2mm", totalEdgesLt2 },
+                        { "total_edges_below_1mm", totalEdgesLt1 },
+                        { "shortest_10_edges", shortest10 },
+                        { "sliver_faces_below_50mm2_count", sliverFacesBelow50.Count },
+                        { "sliver_faces_below_50mm2", sliverFacesBelow50 },
+                        { "min_dihedral_angle_deg", Math.Round(globalMinDihedral, 2) }
+                    }
+                },
+                { "step_roundtrip", stepRoundtrip },
+                { "elapsed_ms", sw.ElapsedMilliseconds }
+            };
+        }
+
+        private static void GetExactBodyExtremesMm(IBody2 body, out double[] minMm, out double[] maxMm)
+        {
+            minMm = null;
+            maxMm = null;
+            if (body == null) return;
+            try
+            {
+                double x, y, z;
+                double minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+                bool ok = body.GetExtremePoint(-1, 0, 0, out x, out y, out z);
+                if (ok) minX = MetersToMm(x);
+                if (ok && (ok = body.GetExtremePoint(1, 0, 0, out x, out y, out z))) maxX = MetersToMm(x);
+                if (ok && (ok = body.GetExtremePoint(0, -1, 0, out x, out y, out z))) minY = MetersToMm(y);
+                if (ok && (ok = body.GetExtremePoint(0, 1, 0, out x, out y, out z))) maxY = MetersToMm(y);
+                if (ok && (ok = body.GetExtremePoint(0, 0, -1, out x, out y, out z))) minZ = MetersToMm(z);
+                if (ok && (ok = body.GetExtremePoint(0, 0, 1, out x, out y, out z))) maxZ = MetersToMm(z);
+                if (ok)
+                {
+                    minMm = new double[] { Math.Round(minX, 4), Math.Round(minY, 4), Math.Round(minZ, 4) };
+                    maxMm = new double[] { Math.Round(maxX, 4), Math.Round(maxY, 4), Math.Round(maxZ, 4) };
+                    return;
+                }
+            }
+            catch { }
+
+            try
+            {
+                double[] box = body.GetBodyBox() as double[];
+                if (box != null && box.Length >= 6)
+                {
+                    minMm = new double[] { Math.Round(MetersToMm(box[0]), 4), Math.Round(MetersToMm(box[1]), 4), Math.Round(MetersToMm(box[2]), 4) };
+                    maxMm = new double[] { Math.Round(MetersToMm(box[3]), 4), Math.Round(MetersToMm(box[4]), 4), Math.Round(MetersToMm(box[5]), 4) };
+                }
+            }
+            catch { }
+        }
+
+        private static double ComputeEdgeLengthMm(IEdge edge)
+        {
+            if (edge == null) return 0.0;
+            try
+            {
+                ICurve curve = edge.GetCurve() as ICurve;
+                ICurveParamData cpd = edge.GetCurveParams3() as ICurveParamData;
+                if (curve != null && cpd != null)
+                {
+                    double lenM = curve.GetLength3(cpd.UMinValue, cpd.UMaxValue);
+                    if (lenM > 0.0) return MetersToMm(lenM);
+                }
+            }
+            catch { }
+            try
+            {
+                IVertex sv = edge.GetStartVertex() as IVertex;
+                IVertex ev = edge.GetEndVertex() as IVertex;
+                if (sv != null && ev != null)
+                {
+                    double[] p1 = sv.GetPoint() as double[];
+                    double[] p2 = ev.GetPoint() as double[];
+                    if (p1 != null && p2 != null && p1.Length >= 3 && p2.Length >= 3)
+                    {
+                        return MetersToMm(Math.Sqrt(Math.Pow(p2[0] - p1[0], 2) + Math.Pow(p2[1] - p1[1], 2) + Math.Pow(p2[2] - p1[2], 2)));
+                    }
+                }
+            }
+            catch { }
+            return 0.0;
+        }
+
+        private static double ComputeEdgeInteriorAngleDeg(IEdge edge, double[] midM)
+        {
+            if (edge == null || midM == null) return -1.0;
+            try
+            {
+                object[] adjFaces = edge.GetTwoAdjacentFaces2() as object[];
+                if (adjFaces == null || adjFaces.Length < 2) return -1.0;
+                IFace2 f1 = adjFaces[0] as IFace2;
+                IFace2 f2 = adjFaces[1] as IFace2;
+                if (f1 == null || f2 == null || object.ReferenceEquals(f1, f2)) return -1.0;
+                double[] n1 = EvaluateFaceNormalAtPoint(f1, midM);
+                double[] n2 = EvaluateFaceNormalAtPoint(f2, midM);
+                if (n1 == null || n2 == null) return -1.0;
+                double dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2];
+                if (dot > 1.0) dot = 1.0;
+                if (dot < -1.0) dot = -1.0;
+                double normalAngleDeg = Math.Acos(dot) * 180.0 / Math.PI;
+                return 180.0 - normalAngleDeg;
+            }
+            catch
+            {
+                return -1.0;
+            }
         }
 
         // 7c. Create (or use active) Assembly document and insert components with position, visibility & transparency
@@ -9674,6 +15352,10 @@ namespace SolidWorksMcp
             double globalMinX = double.MaxValue, globalMinY = double.MaxValue, globalMinZ = double.MaxValue;
             double globalMaxX = double.MinValue, globalMaxY = double.MinValue, globalMaxZ = double.MinValue;
             bool hasExactBounds = false;
+            double totalMassVolM3 = 0.0;
+            double totalMassAreaM2 = 0.0;
+            double weightedCx = 0.0, weightedCy = 0.0, weightedCz = 0.0;
+            bool hasFastMass = false;
 
             foreach (object bObj in bodies)
             {
@@ -9681,53 +15363,73 @@ namespace SolidWorksMcp
                 if (body == null) continue;
 
                 var bDict = new Dictionary<string, object>();
+                int faceCount = body.GetFaceCount();
+                int edgeCount = body.GetEdgeCount();
                 bDict["name"] = body.Name;
-                bDict["face_count"] = body.GetFaceCount();
-                bDict["edge_count"] = body.GetEdgeCount();
+                bDict["face_count"] = faceCount;
+                bDict["edge_count"] = edgeCount;
 
-                // 1. Exact vertex bounds (from analytical edge vertices)
+                try
+                {
+                    double[] bmp = body.GetMassProperties(0.0) as double[];
+                    if (bmp != null && bmp.Length >= 5 && bmp[3] > 0.0)
+                    {
+                        hasFastMass = true;
+                        totalMassVolM3 += bmp[3];
+                        totalMassAreaM2 += bmp[4];
+                        weightedCx += bmp[0] * bmp[3];
+                        weightedCy += bmp[1] * bmp[3];
+                        weightedCz += bmp[2] * bmp[3];
+                    }
+                }
+                catch { }
+
+                double[] box = null;
+                try { box = body.GetBodyBox() as double[]; } catch { }
+
+                // Exact vertex bounds for normal parametric parts (<= 400 edges) or when GetBodyBox() is unavailable;
+                // large CFD/imported B-Reps (> 400 edges) use GetBodyBox() directly to avoid thousands of COM calls.
                 double vMinX = double.MaxValue, vMinY = double.MaxValue, vMinZ = double.MaxValue;
                 double vMaxX = double.MinValue, vMaxY = double.MinValue, vMaxZ = double.MinValue;
                 int vertexCount = 0;
 
-                try
+                if (edgeCount <= 400 || box == null || box.Length < 6)
                 {
-                    object[] edges = body.GetEdges() as object[];
-                    if (edges != null)
+                    try
                     {
-                        foreach (object eObj in edges)
+                        object[] edges = body.GetEdges() as object[];
+                        if (edges != null)
                         {
-                            IEdge edge = eObj as IEdge;
-                            if (edge == null) continue;
-
-                            IVertex sv = edge.GetStartVertex() as IVertex;
-                            IVertex ev = edge.GetEndVertex() as IVertex;
-                            IVertex[] verts = new IVertex[] { sv, ev };
-                            foreach (IVertex v in verts)
+                            foreach (object eObj in edges)
                             {
-                                if (v == null) continue;
-                                double[] pt = v.GetPoint() as double[];
-                                if (pt != null && pt.Length >= 3)
+                                IEdge edge = eObj as IEdge;
+                                if (edge == null) continue;
+
+                                IVertex sv = edge.GetStartVertex() as IVertex;
+                                IVertex ev = edge.GetEndVertex() as IVertex;
+                                IVertex[] verts = new IVertex[] { sv, ev };
+                                foreach (IVertex v in verts)
                                 {
-                                    vertexCount++;
-                                    if (pt[0] < vMinX) vMinX = pt[0];
-                                    if (pt[1] < vMinY) vMinY = pt[1];
-                                    if (pt[2] < vMinZ) vMinZ = pt[2];
-                                    if (pt[0] > vMaxX) vMaxX = pt[0];
-                                    if (pt[1] > vMaxY) vMaxY = pt[1];
-                                    if (pt[2] > vMaxZ) vMaxZ = pt[2];
+                                    if (v == null) continue;
+                                    double[] pt = v.GetPoint() as double[];
+                                    if (pt != null && pt.Length >= 3)
+                                    {
+                                        vertexCount++;
+                                        if (pt[0] < vMinX) vMinX = pt[0];
+                                        if (pt[1] < vMinY) vMinY = pt[1];
+                                        if (pt[2] < vMinZ) vMinZ = pt[2];
+                                        if (pt[0] > vMaxX) vMaxX = pt[0];
+                                        if (pt[1] > vMaxY) vMaxY = pt[1];
+                                        if (pt[2] > vMaxZ) vMaxZ = pt[2];
+                                    }
                                 }
                             }
                         }
                     }
+                    catch
+                    {
+                    }
                 }
-                catch
-                {
-                }
-
-                // 2. Fallback or supplement with GetBodyBox()
-                double[] box = null;
-                try { box = body.GetBodyBox() as double[]; } catch { }
 
                 if (vertexCount > 0 && vMaxX >= vMinX)
                 {
@@ -9768,6 +15470,8 @@ namespace SolidWorksMcp
                     bDict["size_x_mm"] = sx;
                     bDict["size_y_mm"] = sy;
                     bDict["size_z_mm"] = sz;
+                    bDict["min_point_mm"] = new double[] { MetersToMm(box[0]), MetersToMm(box[1]), MetersToMm(box[2]) };
+                    bDict["max_point_mm"] = new double[] { MetersToMm(box[3]), MetersToMm(box[4]), MetersToMm(box[5]) };
 
                     if (box[0] < globalMinX) globalMinX = box[0];
                     if (box[1] < globalMinY) globalMinY = box[1];
@@ -9790,29 +15494,43 @@ namespace SolidWorksMcp
                 summary["exact_size_z_mm"] = MetersToMm(globalMaxZ - globalMinZ);
             }
 
-            // Mass properties (Volume & Surface Area)
-            try
+            // Mass properties (fast IBody2.GetMassProperties first, IMassProperty fallback)
+            if (hasFastMass && totalMassVolM3 > 0.0)
             {
-                IMassProperty mp = (IMassProperty)doc.Extension.CreateMassProperty();
-                if (mp != null)
+                summary["volume_mm3"] = Math.Round(totalMassVolM3 * 1e9, 2);
+                summary["surface_area_mm2"] = Math.Round(totalMassAreaM2 * 1e6, 2);
+                summary["center_of_mass_mm"] = new double[]
                 {
-                    mp.UseSystemUnits = true; // Meters, kilograms
-                    summary["volume_mm3"] = Math.Round(mp.Volume * 1e9, 2);
-                    summary["surface_area_mm2"] = Math.Round(mp.SurfaceArea * 1e6, 2);
-                    double[] com = mp.CenterOfMass as double[];
-                    if (com != null && com.Length >= 3)
+                    MetersToMm(weightedCx / totalMassVolM3),
+                    MetersToMm(weightedCy / totalMassVolM3),
+                    MetersToMm(weightedCz / totalMassVolM3)
+                };
+            }
+            else
+            {
+                try
+                {
+                    IMassProperty mp = (IMassProperty)doc.Extension.CreateMassProperty();
+                    if (mp != null)
                     {
-                        summary["center_of_mass_mm"] = new double[]
+                        mp.UseSystemUnits = true; // Meters, kilograms
+                        summary["volume_mm3"] = Math.Round(mp.Volume * 1e9, 2);
+                        summary["surface_area_mm2"] = Math.Round(mp.SurfaceArea * 1e6, 2);
+                        double[] com = mp.CenterOfMass as double[];
+                        if (com != null && com.Length >= 3)
                         {
-                            MetersToMm(com[0]),
-                            MetersToMm(com[1]),
-                            MetersToMm(com[2])
-                        };
+                            summary["center_of_mass_mm"] = new double[]
+                            {
+                                MetersToMm(com[0]),
+                                MetersToMm(com[1]),
+                                MetersToMm(com[2])
+                            };
+                        }
                     }
                 }
-            }
-            catch
-            {
+                catch
+                {
+                }
             }
 
             return summary;
@@ -10179,7 +15897,7 @@ namespace SolidWorksMcp
             return false;
         }
 
-        private static List<EdgeCandidate> CollectBodyEdgeCandidates(IModelDoc2 doc)
+        private List<EdgeCandidate> CollectBodyEdgeCandidates(IModelDoc2 doc, bool evaluateAngles = true)
         {
             var candidates = new List<EdgeCandidate>();
             IPartDoc part = doc as IPartDoc;
@@ -10188,6 +15906,7 @@ namespace SolidWorksMcp
             object[] bodies = part.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
             if (bodies == null) return candidates;
 
+            int processed = 0;
             foreach (object bObj in bodies)
             {
                 IBody2 body = bObj as IBody2;
@@ -10197,6 +15916,8 @@ namespace SolidWorksMcp
 
                 foreach (object eObj in edges)
                 {
+                    if ((processed & 127) == 0) ThrowIfCancelled();
+                    processed++;
                     IEdge edge = eObj as IEdge;
                     if (edge == null) continue;
 
@@ -10206,7 +15927,7 @@ namespace SolidWorksMcp
                     var cand = new EdgeCandidate();
                     cand.Edge = edge;
                     cand.MidpointM = midM;
-                    cand.IsSharp = IsSharpSolidEdge(edge, midM);
+                    cand.IsSharp = evaluateAngles ? IsSharpSolidEdge(edge, midM) : true;
                     cand.Selected = false;
                     candidates.Add(cand);
                 }
